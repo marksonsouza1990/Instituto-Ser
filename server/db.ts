@@ -151,23 +151,48 @@ export function translateSqliteToPostgres(rawSql: string, forRun = false): strin
   return out;
 }
 
-function buildPostgresPool(rawConnStr: string): pg.Pool {
-  let connStr = rawConnStr;
-  let isLocal = false;
-  try {
-    const parsed = new URL(rawConnStr);
-    isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
-    if (!isLocal) {
-      parsed.searchParams.delete('sslmode');
-      connStr = parsed.toString();
-    }
-  } catch {
-    isLocal = /@(localhost|127\.0\.0\.1)[:/]/i.test(rawConnStr);
-    if (!isLocal) {
-      connStr = rawConnStr.replace(/([?&])sslmode=[^&]*&?/gi, '$1').replace(/[?&]$/, '');
+function sanitizePostgresConnectionString(rawConnStr: string): { connStr: string; isLocal: boolean } {
+  let candidate = rawConnStr.trim();
+  const protoMatch = candidate.match(/^(postgres(?:ql)?:\/\/)([^@]+)@(.+)$/i);
+  if (protoMatch) {
+    // Use the LAST '@' as host separator in case the password itself contains unencoded '@' or '#'
+    const lastAt = candidate.lastIndexOf('@');
+    const protoEnd = candidate.indexOf('://') + 3;
+    const creds = candidate.slice(protoEnd, lastAt);
+    const hostAndRest = candidate.slice(lastAt + 1);
+    const colonIdx = creds.indexOf(':');
+    if (colonIdx !== -1) {
+      const user = creds.slice(0, colonIdx);
+      const rawPass = creds.slice(colonIdx + 1);
+      let decodedPass = rawPass;
+      try {
+        decodedPass = decodeURIComponent(rawPass);
+      } catch {
+        decodedPass = rawPass;
+      }
+      candidate = `${candidate.slice(0, protoEnd)}${user}:${encodeURIComponent(decodedPass)}@${hostAndRest}`;
     }
   }
 
+  let isLocal = false;
+  try {
+    const parsed = new URL(candidate);
+    isLocal = parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1';
+    if (!isLocal) {
+      parsed.searchParams.delete('sslmode');
+      candidate = parsed.toString();
+    }
+  } catch {
+    isLocal = /@(localhost|127\.0\.0\.1)[:/]/i.test(candidate);
+    if (!isLocal) {
+      candidate = candidate.replace(/([?&])sslmode=[^&]*&?/gi, '$1').replace(/[?&]$/, '');
+    }
+  }
+  return { connStr: candidate, isLocal };
+}
+
+function buildPostgresPool(rawConnStr: string): pg.Pool {
+  const { connStr, isLocal } = sanitizePostgresConnectionString(rawConnStr);
   return new Pool({
     connectionString: connStr,
     ssl: isLocal ? false : { rejectUnauthorized: false },
