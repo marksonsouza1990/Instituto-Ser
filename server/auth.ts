@@ -6,31 +6,37 @@ import type { UserRole } from '../src/types.ts';
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
 let cachedDbSecret: string | null = null;
 
+export async function ensureSessionSecretLoaded(): Promise<void> {
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0) {
+    return;
+  }
+  if (cachedDbSecret) return;
+  try {
+    const existing = await db
+      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
+      .get<{ value: string }>();
+    if (existing?.value) {
+      cachedDbSecret = existing.value;
+      return;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    await db
+      .prepare(`INSERT OR IGNORE INTO system_config (key, value) VALUES ('session_secret', ?)`)
+      .run(generated);
+    const saved = await db
+      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
+      .get<{ value: string }>();
+    cachedDbSecret = saved?.value || generated;
+  } catch {
+    // Fallback to ephemeral secret if DB unavailable
+  }
+}
+
 function getSessionSecret(): string {
   if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0) {
     return process.env.SESSION_SECRET.trim();
   }
-  if (cachedDbSecret) return cachedDbSecret;
-  try {
-    const existing = db
-      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
-      .get() as { value: string } | undefined;
-    if (existing?.value) {
-      cachedDbSecret = existing.value;
-      return existing.value;
-    }
-    const generated = crypto.randomBytes(32).toString('hex');
-    db.prepare(`INSERT OR IGNORE INTO system_config (key, value) VALUES ('session_secret', ?)`).run(
-      generated
-    );
-    const saved = db
-      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
-      .get() as { value: string } | undefined;
-    cachedDbSecret = saved?.value || generated;
-    return cachedDbSecret;
-  } catch {
-    return EPHEMERAL_SECRET;
-  }
+  return cachedDbSecret || EPHEMERAL_SECRET;
 }
 
 export function hashPassword(password: string): string {
@@ -151,37 +157,37 @@ export function hasUserRole(user: Pick<AuthenticatedUser, 'role' | 'roles'> | un
   return roles.some((r) => allowedRoles.includes(r));
 }
 
-export function isAdminBootstrapped(): boolean {
+export async function isAdminBootstrapped(): Promise<boolean> {
   const hasEnvPasscode = Boolean(
     process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
   );
   if (hasEnvPasscode) return true;
-  const rows = db
+  const rows = await db
     .prepare(`SELECT role, roles_json FROM users`)
-    .all() as { role: UserRole; roles_json: string | null }[];
+    .all<{ role: UserRole; roles_json: string | null }>();
   return rows.some((r) => parseUserRoles(r.role, r.roles_json).includes('admin'));
 }
 
-export function requireAuth(req: AuthRequest, res: Response, next: NextFunction): void {
-  const authHeader = req.headers.authorization;
-  if (!authHeader || !authHeader.startsWith('Bearer ')) {
-    res.status(401).json({ error: 'Autenticação obrigatória.' });
-    return;
-  }
-  const token = authHeader.slice('Bearer '.length).trim();
-  const payload = verifyAuthToken(token);
-  if (!payload) {
-    res.status(401).json({ error: 'Sessão expirada ou inválida. Faça login novamente.' });
-    return;
-  }
+export async function requireAuth(req: AuthRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization;
+    if (!authHeader || !authHeader.startsWith('Bearer ')) {
+      res.status(401).json({ error: 'Autenticação obrigatória.' });
+      return;
+    }
+    const token = authHeader.slice('Bearer '.length).trim();
+    const payload = verifyAuthToken(token);
+    if (!payload) {
+      res.status(401).json({ error: 'Sessão expirada ou inválida. Faça login novamente.' });
+      return;
+    }
 
-  const user = db
-    .prepare(
-      `SELECT id, name, email, role, roles_json, specialty, active, approval_status, created_at, last_login_at
-       FROM users WHERE id = ?`
-    )
-    .get(payload.uid) as
-    | {
+    const user = await db
+      .prepare(
+        `SELECT id, name, email, role, roles_json, specialty, active, approval_status, created_at, last_login_at
+         FROM users WHERE id = ?`
+      )
+      .get<{
         id: number;
         name: string;
         email: string;
@@ -192,28 +198,30 @@ export function requireAuth(req: AuthRequest, res: Response, next: NextFunction)
         approval_status: 'pendente' | 'aprovado' | 'recusado' | null;
         created_at: string;
         last_login_at: string | null;
-      }
-    | undefined;
+      }>(payload.uid);
 
-  if (!user || user.active !== 1 || (user.approval_status && user.approval_status !== 'aprovado')) {
-    res.status(401).json({ error: 'Usuário inativo, pendente de autorização ou não encontrado.' });
-    return;
+    if (!user || user.active !== 1 || (user.approval_status && user.approval_status !== 'aprovado')) {
+      res.status(401).json({ error: 'Usuário inativo, pendente de autorização ou não encontrado.' });
+      return;
+    }
+
+    const roles = parseUserRoles(user.role, user.roles_json);
+    req.authUser = {
+      id: user.id,
+      name: user.name,
+      email: user.email,
+      role: roles[0],
+      roles,
+      specialty: user.specialty,
+      active: user.active === 1,
+      approval_status: user.approval_status || 'aprovado',
+      created_at: user.created_at,
+      last_login_at: user.last_login_at,
+    };
+    next();
+  } catch (err) {
+    next(err);
   }
-
-  const roles = parseUserRoles(user.role, user.roles_json);
-  req.authUser = {
-    id: user.id,
-    name: user.name,
-    email: user.email,
-    role: roles[0],
-    roles,
-    specialty: user.specialty,
-    active: user.active === 1,
-    approval_status: user.approval_status || 'aprovado',
-    created_at: user.created_at,
-    last_login_at: user.last_login_at,
-  };
-  next();
 }
 
 export function requireRole(...allowedRoles: UserRole[]) {

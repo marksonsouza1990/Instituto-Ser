@@ -1,6 +1,13 @@
 import crypto from 'node:crypto';
-import type { Express, Response } from 'express';
-import { db, logAudit } from './db.ts';
+import type { Express, NextFunction, Response } from 'express';
+import {
+  db,
+  isCloudDbConfigured,
+  isEphemeralServerless,
+  isPostgresConfigured,
+  isTursoConfigured,
+  logAudit,
+} from './db.ts';
 import {
   type AuthRequest,
   VALID_ROLES,
@@ -86,24 +93,45 @@ function safeNumber(val: unknown, fallback = 0): number {
   return Number.isFinite(n) ? n : fallback;
 }
 
-export function registerRoutes(app: Express): void {
+type RouteHandler = (req: AuthRequest, res: Response, next: NextFunction) => unknown;
+
+export function registerRoutes(rawApp: Express): void {
+  const wrapAsync =
+    (fn: RouteHandler) =>
+    (req: AuthRequest, res: Response, next: NextFunction) => {
+      Promise.resolve(fn(req, res, next)).catch(next);
+    };
+  const registerMethod =
+    (method: 'get' | 'post' | 'put' | 'patch' | 'delete') =>
+    (routePath: string, ...handlers: RouteHandler[]) =>
+      rawApp[method](routePath, ...handlers.map(wrapAsync));
+  const app = {
+    get: registerMethod('get'),
+    post: registerMethod('post'),
+    put: registerMethod('put'),
+    patch: registerMethod('patch'),
+    delete: registerMethod('delete'),
+  };
   // ---------------- AUTH ROUTES ----------------
-  app.get('/api/auth/status', (_req, res) => {
+  app.get('/api/auth/status', async (_req, res) => {
     const hasEnvPasscode = Boolean(
       process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
     );
-    const ephemeralStorage =
-      (process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV)) &&
-      !process.env.SQLITE_DATA_DIR?.trim();
     res.json({
-      bootstrapped: isAdminBootstrapped(),
+      bootstrapped: await isAdminBootstrapped(),
       hasEnvPasscode,
-      ephemeralStorage,
+      ephemeralStorage: isEphemeralServerless(),
+      cloudDbConnected: isCloudDbConfigured(),
+      cloudDbProvider: isPostgresConfigured()
+        ? 'supabase'
+        : isTursoConfigured()
+          ? 'turso'
+          : 'local',
     });
   });
 
-  app.post('/api/auth/bootstrap-admin', (req, res) => {
-    if (isAdminBootstrapped()) {
+  app.post('/api/auth/bootstrap-admin', async (req, res) => {
+    if (await isAdminBootstrapped()) {
       res.status(409).json({
         error: 'O sistema já possui um administrador configurado. Utilize o login normal.',
       });
@@ -123,7 +151,7 @@ export function registerRoutes(app: Express): void {
     }
 
     const passwordHash = hashPassword(password);
-    const result = db
+    const result = await db
       .prepare(
         `INSERT INTO users (name, email, password_hash, role, roles_json, active, approval_status, approved_by, approved_at, last_login_at)
          VALUES (?, ?, ?, 'admin', '["admin"]', 1, 'aprovado', 'Configuração Inicial', datetime('now'), datetime('now'))`
@@ -131,7 +159,7 @@ export function registerRoutes(app: Express): void {
       .run(name, email, passwordHash);
 
     const uid = Number(result.lastInsertRowid);
-    const user = db
+    const user = await db
       .prepare(`SELECT id, name, email, role, roles_json, specialty, active, approval_status, created_at, last_login_at FROM users WHERE id = ?`)
       .get(uid) as {
       id: number;
@@ -145,7 +173,7 @@ export function registerRoutes(app: Express): void {
       last_login_at: string | null;
     };
 
-    logAudit({
+    await logAudit({
       userId: uid,
       userName: name,
       userRole: 'admin',
@@ -163,7 +191,7 @@ export function registerRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/auth/request-access', (req, res) => {
+  app.post('/api/auth/request-access', async (req, res) => {
     const name = safeString(req.body?.name, 160);
     const email = safeString(req.body?.email, 160).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
@@ -183,7 +211,7 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    const existing = db
+    const existing = await db
       .prepare(`SELECT id, approval_status FROM users WHERE lower(email) = ?`)
       .get(email) as { id: number; approval_status?: string } | undefined;
 
@@ -201,7 +229,7 @@ export function registerRoutes(app: Express): void {
     }
 
     const rolesJson = JSON.stringify(requestedRoles);
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO users (name, email, password_hash, role, roles_json, requested_role, requested_roles_json, specialty, active, approval_status, approval_notes)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 'pendente', ?)`
@@ -218,7 +246,7 @@ export function registerRoutes(app: Express): void {
         approvalNotes
       );
 
-    logAudit({
+    await logAudit({
       userId: Number(r.lastInsertRowid),
       userName: name,
       userRole: requestedRoles.join(', '),
@@ -235,7 +263,7 @@ export function registerRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', async (req, res) => {
     const email = safeString(req.body?.email, 160).toLowerCase();
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -245,7 +273,7 @@ export function registerRoutes(app: Express): void {
     }
 
     const envPasscode = process.env.ADMIN_PASSCODE?.trim();
-    const userRow = db
+    const userRow = await db
       .prepare(`SELECT * FROM users WHERE lower(email) = ?`)
       .get(email) as
       | {
@@ -267,27 +295,27 @@ export function registerRoutes(app: Express): void {
     if (envPasscode && envPasscode.length > 0 && password === envPasscode) {
       let adminUser = userRow;
       if (!adminUser) {
-        const anyAdmin = db
+        const anyAdmin = await db
           .prepare(`SELECT * FROM users WHERE role = 'admin' OR roles_json LIKE '%"admin"%' ORDER BY id ASC LIMIT 1`)
           .get() as typeof userRow;
         if (anyAdmin) {
           adminUser = anyAdmin;
         } else {
-          const inserted = db
+          const inserted = await db
             .prepare(
               `INSERT INTO users (name, email, password_hash, role, roles_json, active, approval_status, approved_by, approved_at, last_login_at)
                VALUES (?, ?, ?, 'admin', '["admin"]', 1, 'aprovado', 'Código Administrativo', datetime('now'), datetime('now'))`
             )
             .run('Administrador Instituto SER', email, hashPassword(envPasscode));
-          adminUser = db
+          adminUser = await db
             .prepare(`SELECT * FROM users WHERE id = ?`)
             .get(Number(inserted.lastInsertRowid)) as typeof userRow;
         }
       }
       const adminRoles = adminUser ? parseUserRoles(adminUser.role, adminUser.roles_json) : [];
       if (adminUser && adminRoles.includes('admin') && adminUser.active === 1) {
-        db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(adminUser.id);
-        logAudit({
+        await db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(adminUser.id);
+        await logAudit({
           userId: adminUser.id,
           userName: adminUser.name,
           userRole: adminRoles.join(', '),
@@ -322,6 +350,14 @@ export function registerRoutes(app: Express): void {
       }
     }
 
+    if (!userRow && !await isAdminBootstrapped()) {
+      res.status(401).json({
+        error:
+          'Nenhum administrador encontrado nesta base de dados (no ambiente serverless o banco temporário é reiniciado). Utilize "Cadastrar Administrador" ou hospede em um servidor Node.js com disco persistente.',
+      });
+      return;
+    }
+
     if (!userRow || !verifyPassword(password, userRow.password_hash)) {
       res.status(401).json({ error: 'E-mail ou senha inválidos.' });
       return;
@@ -347,8 +383,8 @@ export function registerRoutes(app: Express): void {
     }
 
     const userRoles = parseUserRoles(userRow.role, userRow.roles_json);
-    db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(userRow.id);
-    logAudit({
+    await db.prepare(`UPDATE users SET last_login_at = datetime('now') WHERE id = ?`).run(userRow.id);
+    await logAudit({
       userId: userRow.id,
       userName: userRow.name,
       userRole: userRoles.join(', '),
@@ -382,13 +418,13 @@ export function registerRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/auth/forgot-password', (req, res) => {
+  app.post('/api/auth/forgot-password', async (req, res) => {
     const email = safeString(req.body?.email, 160).toLowerCase();
     if (!email) {
       res.status(400).json({ error: 'Informe o e-mail cadastrado.' });
       return;
     }
-    const user = db
+    const user = await db
       .prepare(
         `SELECT id, name, email, role FROM users
          WHERE lower(email) = ? AND active = 1 AND (approval_status IS NULL OR approval_status = 'aprovado')`
@@ -399,12 +435,12 @@ export function registerRoutes(app: Express): void {
       const rawToken = crypto.randomBytes(16).toString('hex');
       const tokenHash = crypto.createHash('sha256').update(rawToken).digest('hex');
       const expiresAt = new Date(Date.now() + 1000 * 60 * 30).toISOString();
-      db.prepare(`INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)`).run(
+      await db.prepare(`INSERT INTO password_resets (user_id, token_hash, expires_at) VALUES (?, ?, ?)`).run(
         user.id,
         tokenHash,
         expiresAt
       );
-      logAudit({
+      await logAudit({
         userId: user.id,
         userName: user.name,
         userRole: user.role,
@@ -422,7 +458,7 @@ export function registerRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/auth/reset-password', (req, res) => {
+  app.post('/api/auth/reset-password', async (req, res) => {
     const email = safeString(req.body?.email, 160).toLowerCase();
     const resetCode = safeString(req.body?.code, 128);
     const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
@@ -432,7 +468,7 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    const user = db
+    const user = await db
       .prepare(`SELECT id, name, role FROM users WHERE lower(email) = ? AND active = 1`)
       .get(email) as { id: number; name: string; role: string } | undefined;
 
@@ -442,7 +478,7 @@ export function registerRoutes(app: Express): void {
     }
 
     const tokenHash = crypto.createHash('sha256').update(resetCode).digest('hex');
-    const resetRow = db
+    const resetRow = await db
       .prepare(
         `SELECT id, expires_at, used_at FROM password_resets
          WHERE user_id = ? AND token_hash = ?
@@ -455,13 +491,13 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+    await db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
       hashPassword(newPassword),
       user.id
     );
-    db.prepare(`UPDATE password_resets SET used_at = datetime('now') WHERE id = ?`).run(resetRow.id);
+    await db.prepare(`UPDATE password_resets SET used_at = datetime('now') WHERE id = ?`).run(resetRow.id);
 
-    logAudit({
+    await logAudit({
       userId: user.id,
       userName: user.name,
       userRole: user.role,
@@ -475,12 +511,12 @@ export function registerRoutes(app: Express): void {
     res.json({ message: 'Senha redefinida com sucesso.' });
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
     res.json({ user: req.authUser });
   });
 
   // ---------------- DASHBOARD ----------------
-  app.get('/api/dashboard', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/dashboard', requireAuth, async (req: AuthRequest, res) => {
     const periodParam = safeString(req.query.period, 20) as DashboardPeriod;
     const period: DashboardPeriod = ['semanal', 'mensal', 'trimestral', 'semestral', 'anual'].includes(
       periodParam
@@ -493,17 +529,17 @@ export function registerRoutes(app: Express): void {
     const canSeeFinance = hasUserRole(req.authUser, FINANCE_ROLES);
     const canSeeHealth = hasUserRole(req.authUser, HEALTH_ROLES);
 
-    const totalStudents = (db.prepare(`SELECT COUNT(*) as c FROM students`).get() as { c: number }).c;
+    const totalStudents = (await db.prepare(`SELECT COUNT(*) as c FROM students`).get() as { c: number }).c;
     const activeStudents = (
-      db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'ativo'`).get() as { c: number }
+      await db.prepare(`SELECT COUNT(*) as c FROM students WHERE status = 'ativo'`).get() as { c: number }
     ).c;
     const totalPatients = canSeeHealth
-      ? (db.prepare(`SELECT COUNT(*) as c FROM patients`).get() as { c: number }).c
+      ? (await db.prepare(`SELECT COUNT(*) as c FROM patients`).get() as { c: number }).c
       : 0;
 
     const completedHealth = canSeeHealth
       ? (
-          db
+          await db
             .prepare(
               `SELECT COUNT(*) as c FROM appointments WHERE status = 'Realizada' AND scheduled_date >= ?`
             )
@@ -511,7 +547,7 @@ export function registerRoutes(app: Express): void {
         ).c
       : 0;
     const attendancePresences = (
-      db
+      await db
         .prepare(
           `SELECT COUNT(*) as c FROM attendance_records WHERE status = 'presente' AND date >= ?`
         )
@@ -520,18 +556,18 @@ export function registerRoutes(app: Express): void {
     const periodAttendances = completedHealth + attendancePresences;
 
     const assistedFamilies = (
-      db.prepare(`SELECT COUNT(*) as c FROM families WHERE active = 1`).get() as { c: number }
+      await db.prepare(`SELECT COUNT(*) as c FROM families WHERE active = 1`).get() as { c: number }
     ).c;
     const activeVolunteers = (
-      db.prepare(`SELECT COUNT(*) as c FROM volunteers WHERE status = 'ativo'`).get() as { c: number }
+      await db.prepare(`SELECT COUNT(*) as c FROM volunteers WHERE status = 'ativo'`).get() as { c: number }
     ).c;
     const activeDonors = (
-      db.prepare(`SELECT COUNT(*) as c FROM donors WHERE status = 'ativo'`).get() as { c: number }
+      await db.prepare(`SELECT COUNT(*) as c FROM donors WHERE status = 'ativo'`).get() as { c: number }
     ).c;
 
     const periodRevenue = canSeeFinance
       ? (
-          db
+          await db
             .prepare(
               `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions
                WHERE type = 'receita' AND status = 'Recebido' AND issue_date >= ?`
@@ -542,7 +578,7 @@ export function registerRoutes(app: Express): void {
 
     const periodExpenses = canSeeFinance
       ? (
-          db
+          await db
             .prepare(
               `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions
                WHERE type = 'despesa' AND status = 'Pago' AND issue_date >= ?`
@@ -553,7 +589,7 @@ export function registerRoutes(app: Express): void {
 
     const allRec = canSeeFinance
       ? (
-          db
+          await db
             .prepare(
               `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions WHERE type = 'receita' AND status = 'Recebido'`
             )
@@ -562,7 +598,7 @@ export function registerRoutes(app: Express): void {
       : 0;
     const allPay = canSeeFinance
       ? (
-          db
+          await db
             .prepare(
               `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions WHERE type = 'despesa' AND status = 'Pago'`
             )
@@ -573,7 +609,7 @@ export function registerRoutes(app: Express): void {
 
     const pendingAttendances = canSeeHealth
       ? (
-          db
+          await db
             .prepare(
               `SELECT COUNT(*) as c FROM appointments WHERE status IN ('Agendada', 'Retorno Agendado')`
             )
@@ -582,7 +618,7 @@ export function registerRoutes(app: Express): void {
       : 0;
 
     const benefitedChildren = (
-      db
+      await db
         .prepare(
           `SELECT COUNT(DISTINCT id) as c FROM students WHERE status IN ('ativo', 'aguardando_vaga')`
         )
@@ -591,16 +627,16 @@ export function registerRoutes(app: Express): void {
 
     // Charts
     // 1. Monthly children evolution (cumulative active/entered students up to each month)
-    const monthlyChildrenEvolution = months.map((m) => {
+    const monthlyChildrenEvolution = await Promise.all(months.map(async (m) => {
       const cutoff = `${m.ym}-31`;
-      const row = db
+      const row = await db
         .prepare(`SELECT COUNT(*) as c FROM students WHERE entry_date <= ? AND status != 'desligado'`)
         .get(cutoff) as { c: number };
       return { label: m.label, count: row.c };
-    });
+    }));
 
     // 2. Attendances by modality
-    const studentsRows = db.prepare(`SELECT programs_json FROM students WHERE status = 'ativo'`).all() as {
+    const studentsRows = await db.prepare(`SELECT programs_json FROM students WHERE status = 'ativo'`).all() as {
       programs_json: string;
     }[];
     const modalityMap = new Map<string, number>();
@@ -621,10 +657,10 @@ export function registerRoutes(app: Express): void {
     }));
 
     // 3. Revenue vs Expenses per month
-    const revenueVsExpenses = months.map((m) => {
+    const revenueVsExpenses = await Promise.all(months.map(async (m) => {
       if (!canSeeFinance) return { label: m.label, revenue: 0, expenses: 0 };
       const rev = (
-        db
+        await db
           .prepare(
             `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions
              WHERE type = 'receita' AND substr(issue_date, 1, 7) = ?`
@@ -632,7 +668,7 @@ export function registerRoutes(app: Express): void {
           .get(m.ym) as { s: number }
       ).s;
       const exp = (
-        db
+        await db
           .prepare(
             `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions
              WHERE type = 'despesa' AND substr(issue_date, 1, 7) = ?`
@@ -640,11 +676,11 @@ export function registerRoutes(app: Express): void {
           .get(m.ym) as { s: number }
       ).s;
       return { label: m.label, revenue: rev, expenses: exp };
-    });
+    }));
 
     // 4. Expenses by category
     const expCatRows = canSeeFinance
-      ? (db
+      ? (await db
           .prepare(
             `SELECT category, COALESCE(SUM(amount), 0) as amount
              FROM financial_transactions
@@ -661,10 +697,10 @@ export function registerRoutes(app: Express): void {
     }));
 
     // 5. Donations evolution
-    const donationsEvolution = months.map((m) => {
+    const donationsEvolution = await Promise.all(months.map(async (m) => {
       if (!canSeeFinance) return { label: m.label, amount: 0 };
       const s = (
-        db
+        await db
           .prepare(
             `SELECT COALESCE(SUM(amount), 0) as s FROM financial_transactions
              WHERE type = 'receita' AND substr(issue_date, 1, 7) = ?`
@@ -672,13 +708,13 @@ export function registerRoutes(app: Express): void {
           .get(m.ym) as { s: number }
       ).s;
       return { label: m.label, amount: s };
-    });
+    }));
 
     // 6. Health attendances (Psicologia vs Médico)
     const healthAttendances = canSeeHealth
-      ? months.map((m) => {
+      ? await Promise.all(months.map(async (m) => {
           const psi = (
-            db
+            await db
               .prepare(
                 `SELECT COUNT(*) as c FROM appointments
                  WHERE specialty = 'Psicologia' AND status = 'Realizada' AND substr(scheduled_date, 1, 7) = ?`
@@ -686,7 +722,7 @@ export function registerRoutes(app: Express): void {
               .get(m.ym) as { c: number }
           ).c;
           const med = (
-            db
+            await db
               .prepare(
                 `SELECT COUNT(*) as c FROM appointments
                  WHERE specialty != 'Psicologia' AND status = 'Realizada' AND substr(scheduled_date, 1, 7) = ?`
@@ -694,54 +730,54 @@ export function registerRoutes(app: Express): void {
               .get(m.ym) as { c: number }
           ).c;
           return { label: m.label, psicologia: psi, medico: med };
-        })
+        }))
       : [];
 
     // 7. Families evolution
-    const familiesEvolution = months.map((m) => {
+    const familiesEvolution = await Promise.all(months.map(async (m) => {
       const c = (
-        db
+        await db
           .prepare(`SELECT COUNT(*) as c FROM families WHERE active = 1 AND substr(created_at, 1, 7) <= ?`)
           .get(m.ym) as { c: number }
       ).c;
       return { label: m.label, count: c };
-    });
+    }));
 
     // 8. Social impact evolution (composite derived directly from real records)
-    const socialImpactEvolution = months.map((m) => {
+    const socialImpactEvolution = await Promise.all(months.map(async (m) => {
       const att = (
-        db
+        await db
           .prepare(
             `SELECT COUNT(*) as c FROM attendance_records WHERE status = 'presente' AND substr(date, 1, 7) = ?`
           )
           .get(m.ym) as { c: number }
       ).c;
       const app = (
-        db
+        await db
           .prepare(
             `SELECT COUNT(*) as c FROM appointments WHERE status = 'Realizada' AND substr(scheduled_date, 1, 7) = ?`
           )
           .get(m.ym) as { c: number }
       ).c;
       const vh = (
-        db
+        await db
           .prepare(
             `SELECT COALESCE(SUM(hours), 0) as h FROM volunteer_hours WHERE substr(activity_date, 1, 7) = ?`
           )
           .get(m.ym) as { h: number }
       ).h;
       const stu = (
-        db
+        await db
           .prepare(`SELECT COUNT(*) as c FROM students WHERE entry_date <= ? AND status = 'ativo'`)
           .get(`${m.ym}-31`) as { c: number }
       ).c;
       const score = Math.round(stu * 6 + (att + app) * 2 + vh * 1.5);
       return { label: m.label, score, attendances: att + app, volunteerHours: vh };
-    });
+    }));
 
     // Feeds
     const recentTransactions = canSeeFinance
-      ? db
+      ? await db
           .prepare(
             `SELECT t.*, p.name as project_name, s.trade_name as supplier_name, d.name as donor_name
              FROM financial_transactions t
@@ -754,7 +790,7 @@ export function registerRoutes(app: Express): void {
       : [];
 
     const upcomingAppointments = canSeeHealth
-      ? db
+      ? await db
           .prepare(
             `SELECT a.*, COALESCE(st.full_name, pt.full_name) as patient_name
              FROM appointments a
@@ -766,7 +802,7 @@ export function registerRoutes(app: Express): void {
           .all()
       : [];
 
-    const upcomingEvents = db
+    const upcomingEvents = await db
       .prepare(
         `SELECT e.*, p.name as project_name
          FROM events e
@@ -776,7 +812,7 @@ export function registerRoutes(app: Express): void {
       .all();
 
     const payableAlerts = canSeeFinance
-      ? db
+      ? await db
           .prepare(
             `SELECT t.*, p.name as project_name, s.trade_name as supplier_name
              FROM financial_transactions t
@@ -789,7 +825,7 @@ export function registerRoutes(app: Express): void {
       : [];
 
     // Students without LGPD consent / authorization document
-    const pendingDocumentsAlerts = db
+    const pendingDocumentsAlerts = await db
       .prepare(
         `SELECT s.id as student_id, s.full_name as student_name, 'Termo LGPD / Autorização pendente' as missing
          FROM students s
@@ -805,13 +841,13 @@ export function registerRoutes(app: Express): void {
 
     // Birthdays in current month (November = '11')
     const currentMonth = '11';
-    const stuBirthdays = db
+    const stuBirthdays = await db
       .prepare(
         `SELECT id, full_name as name, birth_date FROM students
          WHERE substr(birth_date, 6, 2) = ? AND status = 'ativo'`
       )
       .all(currentMonth) as { id: number; name: string; birth_date: string }[];
-    const volBirthdays = db
+    const volBirthdays = await db
       .prepare(
         `SELECT id, full_name as name, birth_date FROM volunteers
          WHERE birth_date IS NOT NULL AND substr(birth_date, 6, 2) = ? AND status = 'ativo'`
@@ -834,7 +870,7 @@ export function registerRoutes(app: Express): void {
       })),
     ].sort((a, b) => a.day - b.day);
 
-    const allRecentActivities = db
+    const allRecentActivities = await db
       .prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 25`)
       .all() as { entity_type: string; [key: string]: unknown }[];
     const recentActivities = allRecentActivities
@@ -892,8 +928,8 @@ export function registerRoutes(app: Express): void {
     '/api/families',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social', ...HEALTH_ROLES, 'professor'),
-    (_req, res) => {
-      const rows = db
+    async (_req, res) => {
+      const rows = await db
         .prepare(
           `SELECT f.*, (SELECT COUNT(*) FROM students s WHERE s.family_id = f.id) as student_count
            FROM families f ORDER BY f.responsible_name ASC`
@@ -907,7 +943,7 @@ export function registerRoutes(app: Express): void {
     '/api/families',
     requireAuth,
     requireRole('admin', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const responsible_name = safeString(req.body?.responsible_name, 160);
       const responsible_phone = safeString(req.body?.responsible_phone, 40);
       const responsible_cpf = safeString(req.body?.responsible_cpf, 20) || null;
@@ -926,7 +962,7 @@ export function registerRoutes(app: Express): void {
       }
 
       if (responsible_cpf) {
-        const dup = db
+        const dup = await db
           .prepare(`SELECT id FROM families WHERE responsible_cpf = ?`)
           .get(responsible_cpf);
         if (dup) {
@@ -935,7 +971,7 @@ export function registerRoutes(app: Express): void {
         }
       }
 
-      const result = db
+      const result = await db
         .prepare(
           `INSERT INTO families (responsible_name, responsible_phone, responsible_cpf, address, neighborhood, household_size, working_members, family_income, vulnerability_level, vulnerability_notes, assistance_history)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -954,7 +990,7 @@ export function registerRoutes(app: Express): void {
           assistance_history
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -964,7 +1000,7 @@ export function registerRoutes(app: Express): void {
         details: `Família de ${responsible_name} cadastrada.`,
       });
 
-      const created = db.prepare(`SELECT * FROM families WHERE id = ?`).get(Number(result.lastInsertRowid));
+      const created = await db.prepare(`SELECT * FROM families WHERE id = ?`).get(Number(result.lastInsertRowid));
       res.status(201).json(created);
     }
   );
@@ -973,9 +1009,9 @@ export function registerRoutes(app: Express): void {
     '/api/families/:id',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'diretoria'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM families WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM families WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1000,7 +1036,7 @@ export function registerRoutes(app: Express): void {
       const active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : Number(existing.active);
 
       if (responsible_cpf) {
-        const dup = db
+        const dup = await db
           .prepare(`SELECT id FROM families WHERE responsible_cpf = ? AND id != ?`)
           .get(responsible_cpf, id);
         if (dup) {
@@ -1009,7 +1045,7 @@ export function registerRoutes(app: Express): void {
         }
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE families SET
           responsible_name = ?, responsible_phone = ?, responsible_cpf = ?, address = ?, neighborhood = ?,
           household_size = ?, working_members = ?, family_income = ?, vulnerability_level = ?,
@@ -1031,7 +1067,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1041,13 +1077,13 @@ export function registerRoutes(app: Express): void {
         details: `Cadastro familiar de ${responsible_name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM families WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM families WHERE id = ?`).get(id));
     }
   );
 
   // ---------------- STUDENTS ----------------
-  app.get('/api/students', requireAuth, (_req, res) => {
-    const rows = db
+  app.get('/api/students', requireAuth, async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT s.*,
           (SELECT p.id FROM patients p WHERE p.student_id = s.id LIMIT 1) as linked_patient_id,
@@ -1071,9 +1107,9 @@ export function registerRoutes(app: Express): void {
     res.json(mapped);
   });
 
-  app.get('/api/students/:id', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/students/:id', requireAuth, async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
-    const row = db
+    const row = await db
       .prepare(
         `SELECT s.*,
           (SELECT p.id FROM patients p WHERE p.student_id = s.id LIMIT 1) as linked_patient_id,
@@ -1088,10 +1124,10 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    const evolutions = db
+    const evolutions = await db
       .prepare(`SELECT * FROM student_evolutions WHERE student_id = ? ORDER BY recorded_at DESC, id DESC`)
       .all(id);
-    const attendance = db
+    const attendance = await db
       .prepare(
         `SELECT ar.*, ac.name as class_name
          FROM attendance_records ar
@@ -1100,7 +1136,7 @@ export function registerRoutes(app: Express): void {
          ORDER BY ar.date DESC LIMIT 30`
       )
       .all(id);
-    const documents = db
+    const documents = await db
       .prepare(
         `SELECT id, title, category, person_type, person_id, person_name, project_id, access_level, file_name, file_mime, file_size, uploaded_by, uploaded_at
          FROM documents WHERE person_type = 'aluno' AND person_id = ?
@@ -1109,7 +1145,7 @@ export function registerRoutes(app: Express): void {
       .all(id);
     const canSeeHealth = hasUserRole(req.authUser, HEALTH_ROLES);
     const appointments = canSeeHealth
-      ? db
+      ? await db
           .prepare(
             `SELECT a.*
              FROM appointments a
@@ -1141,7 +1177,7 @@ export function registerRoutes(app: Express): void {
     '/api/students',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const full_name = safeString(req.body?.full_name, 160);
       const birth_date = safeString(req.body?.birth_date, 20);
       const cpf = safeString(req.body?.cpf, 20) || null;
@@ -1173,14 +1209,14 @@ export function registerRoutes(app: Express): void {
       }
 
       if (cpf) {
-        const dupCpf = db.prepare(`SELECT id FROM students WHERE cpf = ?`).get(cpf);
+        const dupCpf = await db.prepare(`SELECT id FROM students WHERE cpf = ?`).get(cpf);
         if (dupCpf) {
           res.status(409).json({ error: 'Já existe um aluno cadastrado com este CPF.' });
           return;
         }
       }
 
-      const dupNameBirth = db
+      const dupNameBirth = await db
         .prepare(`SELECT id FROM students WHERE lower(full_name) = lower(?) AND birth_date = ?`)
         .get(full_name, birth_date);
       if (dupNameBirth) {
@@ -1188,7 +1224,7 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const result = db
+      const result = await db
         .prepare(
           `INSERT INTO students (
             family_id, full_name, birth_date, cpf, rg, address, school_name, school_year, school_shift,
@@ -1222,7 +1258,7 @@ export function registerRoutes(app: Express): void {
         );
 
       const studentId = Number(result.lastInsertRowid);
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1232,7 +1268,7 @@ export function registerRoutes(app: Express): void {
         details: `Aluno ${full_name} cadastrado.`,
       });
 
-      const created = db.prepare(`SELECT * FROM students WHERE id = ?`).get(studentId) as Record<string, unknown>;
+      const created = await db.prepare(`SELECT * FROM students WHERE id = ?`).get(studentId) as Record<string, unknown>;
       res.status(201).json({ ...created, programs });
     }
   );
@@ -1241,9 +1277,9 @@ export function registerRoutes(app: Express): void {
     '/api/students/:id',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM students WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM students WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1274,14 +1310,14 @@ export function registerRoutes(app: Express): void {
       const status = safeString(req.body?.status, 30) || String(existing.status);
 
       if (cpf) {
-        const dup = db.prepare(`SELECT id FROM students WHERE cpf = ? AND id != ?`).get(cpf, id);
+        const dup = await db.prepare(`SELECT id FROM students WHERE cpf = ? AND id != ?`).get(cpf, id);
         if (dup) {
           res.status(409).json({ error: 'CPF já vinculado a outro aluno.' });
           return;
         }
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE students SET
           full_name = ?, birth_date = ?, cpf = ?, rg = ?, address = ?, school_name = ?, school_year = ?, school_shift = ?,
           guardian_name = ?, guardian_phone = ?, household_size = ?, family_income = ?, working_members = ?,
@@ -1312,12 +1348,12 @@ export function registerRoutes(app: Express): void {
       );
 
       // Sync linked patient personal fields automatically
-      db.prepare(
+      await db.prepare(
         `UPDATE patients SET full_name = ?, birth_date = ?, cpf = ?, guardian_name = ?, contact_phone = ?, updated_at = datetime('now')
          WHERE student_id = ?`
       ).run(full_name, birth_date, cpf, guardian_name, guardian_phone, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1335,7 +1371,7 @@ export function registerRoutes(app: Express): void {
     '/api/students/:id/evolutions',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'professor', ...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const studentId = Number(req.params.id);
       const category = safeString(req.body?.category, 60) || 'Pedagógico';
       const note = safeString(req.body?.note, 2000);
@@ -1346,14 +1382,14 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO student_evolutions (student_id, author_id, author_name, category, note, recorded_at)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
         .run(studentId, req.authUser!.id, req.authUser!.name, category, note, recorded_at);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1364,7 +1400,7 @@ export function registerRoutes(app: Express): void {
       });
 
       res.status(201).json(
-        db.prepare(`SELECT * FROM student_evolutions WHERE id = ?`).get(Number(r.lastInsertRowid))
+        await db.prepare(`SELECT * FROM student_evolutions WHERE id = ?`).get(Number(r.lastInsertRowid))
       );
     }
   );
@@ -1375,8 +1411,8 @@ export function registerRoutes(app: Express): void {
     '/api/patients',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (_req, res) => {
-      const rows = db
+    async (_req, res) => {
+      const rows = await db
         .prepare(
           `SELECT p.id, p.student_id,
             COALESCE(s.full_name, p.full_name) as full_name,
@@ -1402,7 +1438,7 @@ export function registerRoutes(app: Express): void {
     '/api/patients',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const student_id = req.body?.student_id ? Number(req.body.student_id) : null;
       const responsible_professional = safeString(req.body?.responsible_professional, 160);
       const specialty = safeString(req.body?.specialty, 80);
@@ -1427,12 +1463,12 @@ export function registerRoutes(app: Express): void {
       let contact_phone = safeString(req.body?.contact_phone, 40);
 
       if (student_id) {
-        const already = db.prepare(`SELECT id FROM patients WHERE student_id = ?`).get(student_id);
+        const already = await db.prepare(`SELECT id FROM patients WHERE student_id = ?`).get(student_id);
         if (already) {
           res.status(409).json({ error: 'Este aluno já está vinculado como paciente (sem duplicidade).' });
           return;
         }
-        const stu = db.prepare(`SELECT * FROM students WHERE id = ?`).get(student_id) as
+        const stu = await db.prepare(`SELECT * FROM students WHERE id = ?`).get(student_id) as
           | Record<string, unknown>
           | undefined;
         if (!stu) {
@@ -1450,7 +1486,7 @@ export function registerRoutes(app: Express): void {
           return;
         }
         if (cpf) {
-          const dup = db.prepare(`SELECT id FROM patients WHERE cpf = ?`).get(cpf);
+          const dup = await db.prepare(`SELECT id FROM patients WHERE cpf = ?`).get(cpf);
           if (dup) {
             res.status(409).json({ error: 'Já existe paciente cadastrado com este CPF.' });
             return;
@@ -1458,7 +1494,7 @@ export function registerRoutes(app: Express): void {
         }
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO patients (
             student_id, full_name, birth_date, cpf, guardian_name, contact_phone,
@@ -1486,7 +1522,7 @@ export function registerRoutes(app: Express): void {
           family_dynamics
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1496,7 +1532,7 @@ export function registerRoutes(app: Express): void {
         details: `Paciente ${full_name} cadastrado${student_id ? ` (vinculado ao aluno #${student_id})` : ''}.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM patients WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -1504,9 +1540,9 @@ export function registerRoutes(app: Express): void {
     '/api/patients/:id/clinical-profile',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1527,7 +1563,7 @@ export function registerRoutes(app: Express): void {
       const school_observations = safeString(req.body?.school_observations, 1500);
       const family_dynamics = safeString(req.body?.family_dynamics, 1500);
 
-      db.prepare(
+      await db.prepare(
         `UPDATE patients SET
           responsible_professional = ?, specialty = ?, follow_up_status = ?,
           blood_type = ?, emergency_contact = ?, clinical_allergies = ?, clinical_medications = ?,
@@ -1548,7 +1584,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1559,7 +1595,7 @@ export function registerRoutes(app: Express): void {
         ipAddress: req.ip,
       });
 
-      res.json(db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id));
     }
   );
 
@@ -1567,9 +1603,9 @@ export function registerRoutes(app: Express): void {
     '/api/patients/:id',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1603,14 +1639,14 @@ export function registerRoutes(app: Express): void {
           : String(existing.clinical_medications || '');
 
       if (cpf) {
-        const dup = db.prepare(`SELECT id FROM patients WHERE cpf = ? AND id != ?`).get(cpf, id);
+        const dup = await db.prepare(`SELECT id FROM patients WHERE cpf = ? AND id != ?`).get(cpf, id);
         if (dup) {
           res.status(409).json({ error: 'CPF já vinculado a outro paciente.' });
           return;
         }
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE patients SET
           full_name = ?, birth_date = ?, cpf = ?, guardian_name = ?, contact_phone = ?,
           responsible_professional = ?, specialty = ?, follow_up_status = ?,
@@ -1633,7 +1669,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1643,7 +1679,7 @@ export function registerRoutes(app: Express): void {
         details: `Cadastro do paciente ${full_name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id));
     }
   );
 
@@ -1651,8 +1687,8 @@ export function registerRoutes(app: Express): void {
     '/api/appointments',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (_req, res) => {
-      const rows = db
+    async (_req, res) => {
+      const rows = await db
         .prepare(
           `SELECT a.*, COALESCE(s.full_name, p.full_name) as patient_name
            FROM appointments a
@@ -1669,7 +1705,7 @@ export function registerRoutes(app: Express): void {
     '/api/appointments',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const patient_id = Number(req.body?.patient_id);
       const professional_name = safeString(req.body?.professional_name, 160);
       const specialty = safeString(req.body?.specialty, 80);
@@ -1685,7 +1721,7 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO appointments (patient_id, professional_name, specialty, scheduled_date, scheduled_time, status, is_return, referral_to, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1702,7 +1738,7 @@ export function registerRoutes(app: Express): void {
           notes
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1712,7 +1748,7 @@ export function registerRoutes(app: Express): void {
         details: `Consulta (${specialty}) agendada para ${scheduled_date} às ${scheduled_time}.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -1720,9 +1756,9 @@ export function registerRoutes(app: Express): void {
     '/api/appointments/:id',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM appointments WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1734,11 +1770,11 @@ export function registerRoutes(app: Express): void {
         req.body?.referral_to !== undefined ? safeString(req.body.referral_to, 200) : String(existing.referral_to);
       const notes = req.body?.notes !== undefined ? safeString(req.body.notes, 1000) : String(existing.notes);
 
-      db.prepare(
+      await db.prepare(
         `UPDATE appointments SET status = ?, referral_to = ?, notes = ?, updated_at = datetime('now') WHERE id = ?`
       ).run(status, referral_to, notes, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1757,9 +1793,9 @@ export function registerRoutes(app: Express): void {
     '/api/patients/:id/medical-records',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const patientId = Number(req.params.id);
-      const rows = db
+      const rows = await db
         .prepare(
           `SELECT * FROM medical_records WHERE patient_id = ? ORDER BY recorded_at DESC, id DESC`
         )
@@ -1786,7 +1822,7 @@ export function registerRoutes(app: Express): void {
         };
       });
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1805,7 +1841,7 @@ export function registerRoutes(app: Express): void {
     '/api/patients/:id/medical-records',
     requireAuth,
     requireRole(...HEALTH_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const patientId = Number(req.params.id);
       const record_type = req.body?.record_type === 'Médico' ? 'Médico' : 'Psicológico';
       const specialty =
@@ -1836,7 +1872,7 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO medical_records (
             patient_id, author_id, author_name, specialty, record_type, checklist_json, vitals_json,
@@ -1858,7 +1894,7 @@ export function registerRoutes(app: Express): void {
           recorded_at
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1869,7 +1905,7 @@ export function registerRoutes(app: Express): void {
         ipAddress: req.ip,
       });
 
-      const created = db.prepare(`SELECT * FROM medical_records WHERE id = ?`).get(Number(r.lastInsertRowid)) as Record<string, unknown>;
+      const created = await db.prepare(`SELECT * FROM medical_records WHERE id = ?`).get(Number(r.lastInsertRowid)) as Record<string, unknown>;
       res.status(201).json({
         ...created,
         checklist: cleanChecklist,
@@ -1879,9 +1915,9 @@ export function registerRoutes(app: Express): void {
   );
 
   // ---------------- PROJECTS ----------------
-  app.get('/api/projects', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/projects', requireAuth, async (req: AuthRequest, res) => {
     const canSeeFinance = hasUserRole(req.authUser, FINANCE_ROLES);
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT p.*,
           COALESCE((SELECT SUM(t.amount) FROM financial_transactions t WHERE t.project_id = p.id AND t.type = 'receita' AND t.status = 'Recebido'), 0) as received_resources,
@@ -1906,7 +1942,7 @@ export function registerRoutes(app: Express): void {
     '/api/projects',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const name = safeString(req.body?.name, 160);
       const description = safeString(req.body?.description, 1000);
       const objective = safeString(req.body?.objective, 500);
@@ -1925,13 +1961,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM projects WHERE lower(name) = lower(?)`).get(name);
+      const dup = await db.prepare(`SELECT id FROM projects WHERE lower(name) = lower(?)`).get(name);
       if (dup) {
         res.status(409).json({ error: 'Já existe um projeto cadastrado com este nome.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO projects (name, description, objective, target_audience, manager_name, start_date, end_date, planned_budget, target_beneficiaries, impact_indicator_label, impact_indicator_value, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -1951,7 +1987,7 @@ export function registerRoutes(app: Express): void {
           status
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -1961,7 +1997,7 @@ export function registerRoutes(app: Express): void {
         details: `Projeto ${name} criado.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM projects WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM projects WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -1969,9 +2005,9 @@ export function registerRoutes(app: Express): void {
     '/api/projects/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -1995,13 +2031,13 @@ export function registerRoutes(app: Express): void {
       const impact_indicator_value = safeString(req.body?.impact_indicator_value, 120);
       const status = safeString(req.body?.status, 40) || String(existing.status);
 
-      const dup = db.prepare(`SELECT id FROM projects WHERE lower(name) = lower(?) AND id != ?`).get(name, id);
+      const dup = await db.prepare(`SELECT id FROM projects WHERE lower(name) = lower(?) AND id != ?`).get(name, id);
       if (dup) {
         res.status(409).json({ error: 'Já existe outro projeto com este nome.' });
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE projects SET
           name = ?, description = ?, objective = ?, target_audience = ?, manager_name = ?,
           start_date = ?, end_date = ?, planned_budget = ?, target_beneficiaries = ?,
@@ -2023,7 +2059,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2033,13 +2069,13 @@ export function registerRoutes(app: Express): void {
         details: `Projeto ${name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id));
     }
   );
 
   // ---------------- SUPPLIERS (ADMIN & FINANCEIRO ONLY) ----------------
-  app.get('/api/suppliers', requireAuth, requireRole(...FINANCE_ROLES), (_req: AuthRequest, res) => {
-    const rows = db
+  app.get('/api/suppliers', requireAuth, requireRole(...FINANCE_ROLES), async (_req: AuthRequest, res) => {
+    const rows = await db
       .prepare(
         `SELECT s.*,
           COALESCE((SELECT SUM(t.amount) FROM financial_transactions t WHERE t.supplier_id = s.id AND t.type = 'despesa' AND t.status = 'Pago'), 0) as total_paid,
@@ -2059,7 +2095,7 @@ export function registerRoutes(app: Express): void {
     '/api/suppliers',
     requireAuth,
     requireRole(...FINANCE_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const legal_name = safeString(req.body?.legal_name, 160);
       const trade_name = safeString(req.body?.trade_name, 160);
       const document = safeString(req.body?.document, 30);
@@ -2076,13 +2112,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM suppliers WHERE document = ?`).get(document);
+      const dup = await db.prepare(`SELECT id FROM suppliers WHERE document = ?`).get(document);
       if (dup) {
         res.status(409).json({ error: 'Já existe fornecedor cadastrado com este CPF/CNPJ.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO suppliers (legal_name, trade_name, document, commercial_contact, phone, email, address, category, bank_details, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -2100,7 +2136,7 @@ export function registerRoutes(app: Express): void {
           status
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2110,7 +2146,7 @@ export function registerRoutes(app: Express): void {
         details: `Fornecedor ${trade_name || legal_name} cadastrado.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -2118,9 +2154,9 @@ export function registerRoutes(app: Express): void {
     '/api/suppliers/:id',
     requireAuth,
     requireRole(...FINANCE_ROLES),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2139,13 +2175,13 @@ export function registerRoutes(app: Express): void {
       const bank_details = safeString(req.body?.bank_details, 250);
       const status = safeString(req.body?.status, 20) || String(existing.status);
 
-      const dup = db.prepare(`SELECT id FROM suppliers WHERE document = ? AND id != ?`).get(document, id);
+      const dup = await db.prepare(`SELECT id FROM suppliers WHERE document = ? AND id != ?`).get(document, id);
       if (dup) {
         res.status(409).json({ error: 'Já existe outro fornecedor cadastrado com este CPF/CNPJ.' });
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE suppliers SET
           legal_name = ?, trade_name = ?, document = ?, commercial_contact = ?,
           phone = ?, email = ?, address = ?, category = ?, bank_details = ?, status = ?,
@@ -2165,7 +2201,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2175,14 +2211,14 @@ export function registerRoutes(app: Express): void {
         details: `Fornecedor ${trade_name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(id));
     }
   );
 
   // ---------------- DONORS ----------------
-  app.get('/api/donors', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/donors', requireAuth, async (req: AuthRequest, res) => {
     const canSeeFinance = hasUserRole(req.authUser, FINANCE_ROLES);
-    const donors = db
+    const donors = await db
       .prepare(
         `SELECT d.*,
           COALESCE((SELECT SUM(t.amount) FROM financial_transactions t WHERE t.donor_id = d.id AND t.type = 'receita' AND t.status = 'Recebido'), 0) as total_donated,
@@ -2192,21 +2228,23 @@ export function registerRoutes(app: Express): void {
       )
       .all() as Record<string, unknown>[];
 
-    const enriched = donors.map((d) => {
-      const projRows = db
-        .prepare(
-          `SELECT DISTINCT p.name FROM financial_transactions t
-           JOIN projects p ON p.id = t.project_id
-           WHERE t.donor_id = ?`
-        )
-        .all(Number(d.id)) as { name: string }[];
-      return {
-        ...d,
-        total_donated: canSeeFinance ? d.total_donated : null,
-        donations_count: canSeeFinance ? d.donations_count : null,
-        supported_projects: projRows.map((p) => p.name),
-      };
-    });
+    const enriched = await Promise.all(
+      donors.map(async (d) => {
+        const projRows = await db
+          .prepare(
+            `SELECT DISTINCT p.name FROM financial_transactions t
+             JOIN projects p ON p.id = t.project_id
+             WHERE t.donor_id = ?`
+          )
+          .all(Number(d.id)) as { name: string }[];
+        return {
+          ...d,
+          total_donated: canSeeFinance ? d.total_donated : null,
+          donations_count: canSeeFinance ? d.donations_count : null,
+          supported_projects: projRows.map((p) => p.name),
+        };
+      })
+    );
 
     res.json(enriched);
   });
@@ -2215,7 +2253,7 @@ export function registerRoutes(app: Express): void {
     '/api/donors',
     requireAuth,
     requireRole('admin', 'financeiro', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const name = safeString(req.body?.name, 160);
       const document = safeString(req.body?.document, 30);
       const phone = safeString(req.body?.phone, 40);
@@ -2231,20 +2269,20 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM donors WHERE document = ?`).get(document);
+      const dup = await db.prepare(`SELECT id FROM donors WHERE document = ?`).get(document);
       if (dup) {
         res.status(409).json({ error: 'Já existe apoiador/doador cadastrado com este CPF/CNPJ.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO donors (name, document, phone, email, address, donor_type, frequency, status, notes)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(name, document, phone, email, address, donor_type, frequency, status, notes);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2254,7 +2292,7 @@ export function registerRoutes(app: Express): void {
         details: `Doador ${name} (${donor_type}) cadastrado.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM donors WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM donors WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -2262,9 +2300,9 @@ export function registerRoutes(app: Express): void {
     '/api/donors/:id',
     requireAuth,
     requireRole('admin', 'financeiro', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2282,20 +2320,20 @@ export function registerRoutes(app: Express): void {
       const status = safeString(req.body?.status, 20) || String(existing.status);
       const notes = safeString(req.body?.notes, 500);
 
-      const dup = db.prepare(`SELECT id FROM donors WHERE document = ? AND id != ?`).get(document, id);
+      const dup = await db.prepare(`SELECT id FROM donors WHERE document = ? AND id != ?`).get(document, id);
       if (dup) {
         res.status(409).json({ error: 'Já existe outro apoiador/doador cadastrado com este CPF/CNPJ.' });
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE donors SET
           name = ?, document = ?, phone = ?, email = ?, address = ?,
           donor_type = ?, frequency = ?, status = ?, notes = ?, updated_at = datetime('now')
          WHERE id = ?`
       ).run(name, document, phone, email, address, donor_type, frequency, status, notes, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2305,7 +2343,7 @@ export function registerRoutes(app: Express): void {
         details: `Doador ${name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id));
     }
   );
 
@@ -2314,8 +2352,8 @@ export function registerRoutes(app: Express): void {
     '/api/finance/transactions',
     requireAuth,
     requireRole(...FINANCE_ROLES),
-    (_req, res) => {
-      const rows = db
+    async (_req, res) => {
+      const rows = await db
         .prepare(
           `SELECT t.*, p.name as project_name, s.trade_name as supplier_name, d.name as donor_name
            FROM financial_transactions t
@@ -2333,8 +2371,8 @@ export function registerRoutes(app: Express): void {
     '/api/finance/history',
     requireAuth,
     requireRole(...FINANCE_ROLES),
-    (_req, res) => {
-      const rows = db
+    async (_req, res) => {
+      const rows = await db
         .prepare(`SELECT * FROM financial_history ORDER BY id DESC LIMIT 100`)
         .all();
       res.json(rows);
@@ -2345,7 +2383,7 @@ export function registerRoutes(app: Express): void {
     '/api/finance/transactions',
     requireAuth,
     requireRole('admin', 'financeiro'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const type = req.body?.type === 'receita' ? 'receita' : 'despesa';
       const description = safeString(req.body?.description, 200);
       const category = safeString(req.body?.category, 80);
@@ -2371,7 +2409,7 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO financial_transactions (
             type, description, category, amount, status, issue_date, due_date, settlement_date,
@@ -2399,12 +2437,12 @@ export function registerRoutes(app: Express): void {
         );
 
       const txId = Number(r.lastInsertRowid);
-      db.prepare(
+      await db.prepare(
         `INSERT INTO financial_history (transaction_id, changed_by, change_type, previous_json, new_json)
          VALUES (?, ?, 'Criação', NULL, ?)`
       ).run(txId, req.authUser!.name, JSON.stringify({ type, description, category, amount, status }));
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2414,7 +2452,7 @@ export function registerRoutes(app: Express): void {
         details: `Lançamento financeiro (${type}): ${description} — R$ ${amount.toFixed(2)}.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM financial_transactions WHERE id = ?`).get(txId));
+      res.status(201).json(await db.prepare(`SELECT * FROM financial_transactions WHERE id = ?`).get(txId));
     }
   );
 
@@ -2422,9 +2460,9 @@ export function registerRoutes(app: Express): void {
     '/api/finance/transactions/:id/settle',
     requireAuth,
     requireRole('admin', 'financeiro'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM financial_transactions WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM financial_transactions WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2435,11 +2473,11 @@ export function registerRoutes(app: Express): void {
       const newStatus = existing.type === 'receita' ? 'Recebido' : 'Pago';
       const settleDate = safeString(req.body?.settlement_date, 20) || '2026-11-23';
 
-      db.prepare(
+      await db.prepare(
         `UPDATE financial_transactions SET status = ?, settlement_date = ?, updated_at = datetime('now') WHERE id = ?`
       ).run(newStatus, settleDate, id);
 
-      db.prepare(
+      await db.prepare(
         `INSERT INTO financial_history (transaction_id, changed_by, change_type, previous_json, new_json)
          VALUES (?, ?, 'Baixa/Pagamento', ?, ?)`
       ).run(
@@ -2449,7 +2487,7 @@ export function registerRoutes(app: Express): void {
         JSON.stringify({ status: newStatus, settlement_date: settleDate })
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2464,8 +2502,8 @@ export function registerRoutes(app: Express): void {
   );
 
   // ---------------- VOLUNTEERS ----------------
-  app.get('/api/volunteers', requireAuth, (_req, res) => {
-    const rows = db
+  app.get('/api/volunteers', requireAuth, async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT v.*, p.name as project_name,
           COALESCE((SELECT SUM(vh.hours) FROM volunteer_hours vh WHERE vh.volunteer_id = v.id), 0) as total_hours
@@ -2481,7 +2519,7 @@ export function registerRoutes(app: Express): void {
     '/api/volunteers',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'diretoria'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const full_name = safeString(req.body?.full_name, 160);
       const birth_date = safeString(req.body?.birth_date, 20) || null;
       const cpf = safeString(req.body?.cpf, 20);
@@ -2500,13 +2538,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM volunteers WHERE cpf = ?`).get(cpf);
+      const dup = await db.prepare(`SELECT id FROM volunteers WHERE cpf = ?`).get(cpf);
       if (dup) {
         res.status(409).json({ error: 'Já existe voluntário/colaborador com este CPF.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO volunteers (full_name, birth_date, cpf, phone, email, area, education, availability, schedule_hours, project_id, entry_date, status)
            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -2526,7 +2564,7 @@ export function registerRoutes(app: Express): void {
           status
         );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2536,7 +2574,7 @@ export function registerRoutes(app: Express): void {
         details: `Voluntário ${full_name} (${area}) cadastrado.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -2544,9 +2582,9 @@ export function registerRoutes(app: Express): void {
     '/api/volunteers/:id',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'diretoria'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2570,13 +2608,13 @@ export function registerRoutes(app: Express): void {
       const entry_date = safeString(req.body?.entry_date, 20) || String(existing.entry_date);
       const status = safeString(req.body?.status, 30) || String(existing.status);
 
-      const dup = db.prepare(`SELECT id FROM volunteers WHERE cpf = ? AND id != ?`).get(cpf, id);
+      const dup = await db.prepare(`SELECT id FROM volunteers WHERE cpf = ? AND id != ?`).get(cpf, id);
       if (dup) {
         res.status(409).json({ error: 'CPF já vinculado a outro voluntário.' });
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE volunteers SET
           full_name = ?, birth_date = ?, cpf = ?, phone = ?, email = ?, area = ?, education = ?,
           availability = ?, schedule_hours = ?, project_id = ?, entry_date = ?, status = ?,
@@ -2598,7 +2636,7 @@ export function registerRoutes(app: Express): void {
         id
       );
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2608,12 +2646,12 @@ export function registerRoutes(app: Express): void {
         details: `Cadastro do voluntário ${full_name} atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(id));
     }
   );
 
-  app.get('/api/volunteers/hours', requireAuth, (_req, res) => {
-    const rows = db
+  app.get('/api/volunteers/hours', requireAuth, async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT vh.*, v.full_name as volunteer_name, p.name as project_name
          FROM volunteer_hours vh
@@ -2625,7 +2663,7 @@ export function registerRoutes(app: Express): void {
     res.json(rows);
   });
 
-  app.post('/api/volunteers/hours', requireAuth, (req: AuthRequest, res) => {
+  app.post('/api/volunteers/hours', requireAuth, async (req: AuthRequest, res) => {
     const volunteer_id = Number(req.body?.volunteer_id);
     const project_id = req.body?.project_id ? Number(req.body.project_id) : null;
     const activity_date = safeString(req.body?.activity_date, 20) || '2026-11-23';
@@ -2637,14 +2675,14 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO volunteer_hours (volunteer_id, project_id, activity_date, hours, activity_description)
          VALUES (?, ?, ?, ?, ?)`
       )
       .run(volunteer_id, project_id, activity_date, hours, activity_description);
 
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.role,
@@ -2654,12 +2692,12 @@ export function registerRoutes(app: Express): void {
       details: `Registro de ${hours}h voluntárias.`,
     });
 
-    res.status(201).json(db.prepare(`SELECT * FROM volunteer_hours WHERE id = ?`).get(Number(r.lastInsertRowid)));
+    res.status(201).json(await db.prepare(`SELECT * FROM volunteer_hours WHERE id = ?`).get(Number(r.lastInsertRowid)));
   });
 
   // ---------------- ACTIVITY TYPES ----------------
-  app.get('/api/activity-types', requireAuth, (_req, res) => {
-    const rows = db
+  app.get('/api/activity-types', requireAuth, async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT at.*,
           (SELECT COUNT(*) FROM attendance_classes ac WHERE ac.activity_type_id = at.id) as classes_count
@@ -2674,7 +2712,7 @@ export function registerRoutes(app: Express): void {
     '/api/activity-types',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const name = safeString(req.body?.name, 120);
       const category = safeString(req.body?.category, 80) || 'Educacional';
       const description = safeString(req.body?.description, 500);
@@ -2686,20 +2724,20 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM activity_types WHERE lower(name) = lower(?)`).get(name);
+      const dup = await db.prepare(`SELECT id FROM activity_types WHERE lower(name) = lower(?)`).get(name);
       if (dup) {
         res.status(409).json({ error: 'Já existe um tipo de atividade com este nome.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO activity_types (name, category, description, default_shift, active)
            VALUES (?, ?, ?, ?, ?)`
         )
         .run(name, category, description, default_shift, active);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2709,7 +2747,7 @@ export function registerRoutes(app: Express): void {
         details: `Tipo de atividade "${name}" criado.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -2717,9 +2755,9 @@ export function registerRoutes(app: Express): void {
     '/api/activity-types/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2733,7 +2771,7 @@ export function registerRoutes(app: Express): void {
       const default_shift = safeString(req.body?.default_shift, 40) || String(existing.default_shift);
       const active = req.body?.active !== undefined ? (req.body.active ? 1 : 0) : Number(existing.active);
 
-      const dup = db
+      const dup = await db
         .prepare(`SELECT id FROM activity_types WHERE lower(name) = lower(?) AND id != ?`)
         .get(name, id);
       if (dup) {
@@ -2741,13 +2779,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE activity_types SET
           name = ?, category = ?, description = ?, default_shift = ?, active = ?, updated_at = datetime('now')
          WHERE id = ?`
       ).run(name, category, description, default_shift, active, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2757,7 +2795,7 @@ export function registerRoutes(app: Express): void {
         details: `Tipo de atividade "${name}" atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id));
     }
   );
 
@@ -2765,17 +2803,17 @@ export function registerRoutes(app: Express): void {
     '/api/activity-types/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM activity_types WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
         res.status(404).json({ error: 'Tipo de atividade não encontrado.' });
         return;
       }
-      db.prepare(`DELETE FROM activity_types WHERE id = ?`).run(id);
-      logAudit({
+      await db.prepare(`DELETE FROM activity_types WHERE id = ?`).run(id);
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2789,8 +2827,8 @@ export function registerRoutes(app: Express): void {
   );
 
   // ---------------- ATTENDANCE ----------------
-  app.get('/api/attendance/classes', requireAuth, (_req, res) => {
-    const rows = db
+  app.get('/api/attendance/classes', requireAuth, async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT ac.*, p.name as project_name, at.name as activity_type_name,
           (SELECT COUNT(*) FROM class_enrollments ce WHERE ce.class_id = ac.id) as student_count
@@ -2807,7 +2845,7 @@ export function registerRoutes(app: Express): void {
     '/api/attendance/classes',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const name = safeString(req.body?.name, 160);
       const project_id = req.body?.project_id ? Number(req.body.project_id) : null;
       const activity_type_id = req.body?.activity_type_id ? Number(req.body.activity_type_id) : null;
@@ -2820,20 +2858,20 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const dup = db.prepare(`SELECT id FROM attendance_classes WHERE lower(name) = lower(?)`).get(name);
+      const dup = await db.prepare(`SELECT id FROM attendance_classes WHERE lower(name) = lower(?)`).get(name);
       if (dup) {
         res.status(409).json({ error: 'Já existe uma turma/oficina com este nome.' });
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO attendance_classes (name, project_id, activity_type_id, instructor_name, schedule_label, shift)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
         .run(name, project_id, activity_type_id, instructor_name, schedule_label, shift);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2843,7 +2881,7 @@ export function registerRoutes(app: Express): void {
         details: `Turma/oficina "${name}" criada.`,
       });
 
-      res.status(201).json(db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -2851,9 +2889,9 @@ export function registerRoutes(app: Express): void {
     '/api/attendance/classes/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -2868,7 +2906,7 @@ export function registerRoutes(app: Express): void {
       const schedule_label = safeString(req.body?.schedule_label, 120) || String(existing.schedule_label);
       const shift = safeString(req.body?.shift, 40) || String(existing.shift);
 
-      const dup = db
+      const dup = await db
         .prepare(`SELECT id FROM attendance_classes WHERE lower(name) = lower(?) AND id != ?`)
         .get(name, id);
       if (dup) {
@@ -2876,13 +2914,13 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      db.prepare(
+      await db.prepare(
         `UPDATE attendance_classes SET
           name = ?, project_id = ?, activity_type_id = ?, instructor_name = ?, schedule_label = ?, shift = ?
          WHERE id = ?`
       ).run(name, project_id, activity_type_id, instructor_name, schedule_label, shift, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2892,15 +2930,15 @@ export function registerRoutes(app: Express): void {
         details: `Turma/oficina "${name}" atualizada.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id));
     }
   );
 
-  app.get('/api/attendance/roster/:classId', requireAuth, (req, res) => {
+  app.get('/api/attendance/roster/:classId', requireAuth, async (req, res) => {
     const classId = Number(req.params.classId);
     const date = safeString(req.query.date, 20) || '2026-11-23';
 
-    const students = db
+    const students = await db
       .prepare(
         `SELECT s.id, s.full_name, s.school_year, s.status as student_status,
           ar.status as attendance_status, ar.justification,
@@ -2921,7 +2959,7 @@ export function registerRoutes(app: Express): void {
     '/api/attendance/record',
     requireAuth,
     requireRole('admin', 'coordenacao_social', 'professor', 'voluntario'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const class_id = Number(req.body?.class_id);
       const date = safeString(req.body?.date, 20);
       const entries = Array.isArray(req.body?.entries) ? req.body.entries : [];
@@ -2931,32 +2969,26 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const upsert = db.prepare(`
-        INSERT INTO attendance_records (class_id, student_id, date, status, justification, recorded_by)
-        VALUES (?, ?, ?, ?, ?, ?)
-        ON CONFLICT(class_id, student_id, date) DO UPDATE SET
-          status = excluded.status,
-          justification = excluded.justification,
-          recorded_by = excluded.recorded_by
-      `);
-
-      db.exec('BEGIN');
-      try {
+      await db.transaction(async (tx) => {
+        const upsert = tx.prepare(`
+          INSERT INTO attendance_records (class_id, student_id, date, status, justification, recorded_by)
+          VALUES (?, ?, ?, ?, ?, ?)
+          ON CONFLICT(class_id, student_id, date) DO UPDATE SET
+            status = excluded.status,
+            justification = excluded.justification,
+            recorded_by = excluded.recorded_by
+        `);
         for (const item of entries) {
           const sid = Number(item.student_id);
           const st = ['presente', 'falta', 'justificada'].includes(item.status)
             ? item.status
             : 'presente';
           const just = safeString(item.justification, 300);
-          upsert.run(class_id, sid, date, st, just, req.authUser!.name);
+          await upsert.run(class_id, sid, date, st, just, req.authUser!.name);
         }
-        db.exec('COMMIT');
-      } catch (err) {
-        db.exec('ROLLBACK');
-        throw err;
-      }
+      });
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -2971,7 +3003,7 @@ export function registerRoutes(app: Express): void {
   );
 
   // ---------------- DOCUMENTS ----------------
-  app.get('/api/documents', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/documents', requireAuth, async (req: AuthRequest, res) => {
     const allowedSet = new Set<string>(['geral']);
     if (hasUserRole(req.authUser, ['admin'])) {
       allowedSet.add('restrito_saude');
@@ -2990,7 +3022,7 @@ export function registerRoutes(app: Express): void {
     const allowedLevels = Array.from(allowedSet);
 
     const placeholders = allowedLevels.map(() => '?').join(',');
-    const rows = db
+    const rows = await db
       .prepare(
         `SELECT d.id, d.title, d.category, d.person_type, d.person_id, d.person_name, d.project_id,
           p.name as project_name, d.access_level, d.file_name, d.file_mime, d.file_size,
@@ -3009,7 +3041,7 @@ export function registerRoutes(app: Express): void {
     '/api/documents',
     requireAuth,
     requireRole('admin', 'diretoria', 'financeiro', 'coordenacao_social', 'saude', 'psicologo', 'medico', 'professor'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const title = safeString(req.body?.title, 180);
       const category = safeString(req.body?.category, 80);
       const person_type = safeString(req.body?.person_type, 30) || 'geral';
@@ -3039,7 +3071,7 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO documents (title, category, person_type, person_id, person_name, project_id, access_level, file_name, file_mime, file_size, file_data_url, uploaded_by)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
@@ -3059,7 +3091,7 @@ export function registerRoutes(app: Express): void {
         req.authUser!.name
       );
 
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.role,
@@ -3070,7 +3102,7 @@ export function registerRoutes(app: Express): void {
     });
 
       res.status(201).json(
-        db
+        await db
           .prepare(
             `SELECT id, title, category, person_type, person_id, person_name, project_id, access_level, file_name, file_mime, file_size, uploaded_by, uploaded_at
              FROM documents WHERE id = ?`
@@ -3080,9 +3112,9 @@ export function registerRoutes(app: Express): void {
     }
   );
 
-  app.get('/api/documents/:id/download', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/documents/:id/download', requireAuth, async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
-    const doc = db.prepare(`SELECT * FROM documents WHERE id = ?`).get(id) as
+    const doc = await db.prepare(`SELECT * FROM documents WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     if (!doc) {
@@ -3112,9 +3144,9 @@ export function registerRoutes(app: Express): void {
   });
 
   // ---------------- EVENTS ----------------
-  app.get('/api/events', requireAuth, (_req, res) => {
+  app.get('/api/events', requireAuth, async (_req, res) => {
     res.json(
-      db
+      await db
         .prepare(
           `SELECT e.*, p.name as project_name FROM events e LEFT JOIN projects p ON p.id = e.project_id ORDER BY e.event_date ASC`
         )
@@ -3126,7 +3158,7 @@ export function registerRoutes(app: Express): void {
     '/api/events',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const title = safeString(req.body?.title, 160);
       const event_date = safeString(req.body?.event_date, 20);
       const event_time = safeString(req.body?.event_time, 10) || '09:00';
@@ -3139,14 +3171,14 @@ export function registerRoutes(app: Express): void {
         return;
       }
 
-      const r = db
+      const r = await db
         .prepare(
           `INSERT INTO events (title, event_date, event_time, location, project_id, description)
            VALUES (?, ?, ?, ?, ?, ?)`
         )
         .run(title, event_date, event_time, location, project_id, description);
 
-      res.status(201).json(db.prepare(`SELECT * FROM events WHERE id = ?`).get(Number(r.lastInsertRowid)));
+      res.status(201).json(await db.prepare(`SELECT * FROM events WHERE id = ?`).get(Number(r.lastInsertRowid)));
     }
   );
 
@@ -3154,9 +3186,9 @@ export function registerRoutes(app: Express): void {
     '/api/events/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM events WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM events WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
@@ -3171,12 +3203,12 @@ export function registerRoutes(app: Express): void {
       const project_id = req.body?.project_id ? Number(req.body.project_id) : null;
       const description = safeString(req.body?.description, 500);
 
-      db.prepare(
+      await db.prepare(
         `UPDATE events SET title = ?, event_date = ?, event_time = ?, location = ?, project_id = ?, description = ?
          WHERE id = ?`
       ).run(title, event_date, event_time, location, project_id, description, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -3186,7 +3218,7 @@ export function registerRoutes(app: Express): void {
         details: `Evento "${title}" atualizado.`,
       });
 
-      res.json(db.prepare(`SELECT * FROM events WHERE id = ?`).get(id));
+      res.json(await db.prepare(`SELECT * FROM events WHERE id = ?`).get(id));
     }
   );
 
@@ -3194,17 +3226,17 @@ export function registerRoutes(app: Express): void {
     '/api/events/:id',
     requireAuth,
     requireRole('admin', 'diretoria', 'coordenacao_social'),
-    (req: AuthRequest, res) => {
+    async (req: AuthRequest, res) => {
       const id = Number(req.params.id);
-      const existing = db.prepare(`SELECT * FROM events WHERE id = ?`).get(id) as
+      const existing = await db.prepare(`SELECT * FROM events WHERE id = ?`).get(id) as
         | Record<string, unknown>
         | undefined;
       if (!existing) {
         res.status(404).json({ error: 'Evento não encontrado.' });
         return;
       }
-      db.prepare(`DELETE FROM events WHERE id = ?`).run(id);
-      logAudit({
+      await db.prepare(`DELETE FROM events WHERE id = ?`).run(id);
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.role,
@@ -3218,14 +3250,14 @@ export function registerRoutes(app: Express): void {
   );
 
   // ---------------- AGENDA INSTITUCIONAL UNIFICADA ----------------
-  app.get('/api/agenda', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/agenda', requireAuth, async (req: AuthRequest, res) => {
     const startDate = safeString(req.query.startDate, 20);
     const endDate = safeString(req.query.endDate, 20);
     const canSeeHealth = hasUserRole(req.authUser, HEALTH_ROLES);
 
     const events =
       startDate && endDate
-        ? db
+        ? await db
             .prepare(
               `SELECT e.*, p.name as project_name
                FROM events e
@@ -3234,7 +3266,7 @@ export function registerRoutes(app: Express): void {
                ORDER BY e.event_date ASC, e.event_time ASC`
             )
             .all(startDate, endDate)
-        : db
+        : await db
             .prepare(
               `SELECT e.*, p.name as project_name
                FROM events e
@@ -3243,7 +3275,7 @@ export function registerRoutes(app: Express): void {
             )
             .all();
 
-    const classes = db
+    const classes = await db
       .prepare(
         `SELECT ac.*, p.name as project_name, at.name as activity_type_name,
           (SELECT COUNT(*) FROM class_enrollments ce WHERE ce.class_id = ac.id) as student_count
@@ -3254,17 +3286,17 @@ export function registerRoutes(app: Express): void {
       )
       .all();
 
-    const activityTypes = db
+    const activityTypes = await db
       .prepare(`SELECT * FROM activity_types WHERE active = 1 ORDER BY name ASC`)
       .all();
 
-    const projects = db
+    const projects = await db
       .prepare(`SELECT id, name, status FROM projects ORDER BY name ASC`)
       .all();
 
     const appointments = canSeeHealth
       ? startDate && endDate
-        ? db
+        ? await db
             .prepare(
               `SELECT a.*, COALESCE(s.full_name, p.full_name) as patient_name
                FROM appointments a
@@ -3274,7 +3306,7 @@ export function registerRoutes(app: Express): void {
                ORDER BY a.scheduled_date ASC, a.scheduled_time ASC`
             )
             .all(startDate, endDate)
-        : db
+        : await db
             .prepare(
               `SELECT a.*, COALESCE(s.full_name, p.full_name) as patient_name
                FROM appointments a
@@ -3286,7 +3318,7 @@ export function registerRoutes(app: Express): void {
       : [];
 
     const patients = canSeeHealth
-      ? db
+      ? await db
           .prepare(
             `SELECT p.id, COALESCE(s.full_name, p.full_name) as full_name,
               p.responsible_professional, p.specialty, p.follow_up_status
@@ -3309,13 +3341,13 @@ export function registerRoutes(app: Express): void {
   });
 
   // ---------------- REPORTS ----------------
-  app.get('/api/reports', requireAuth, (req: AuthRequest, res) => {
+  app.get('/api/reports', requireAuth, async (req: AuthRequest, res) => {
     const startDate = safeString(req.query.startDate, 20) || '2026-01-01';
     const endDate = safeString(req.query.endDate, 20) || '2026-12-31';
     const canSeeFinance = hasUserRole(req.authUser, FINANCE_ROLES);
     const canSeeHealth = hasUserRole(req.authUser, HEALTH_ROLES);
 
-    const students = db
+    const students = await db
       .prepare(
         `SELECT s.id, s.full_name, s.birth_date, s.school_name, s.school_year, s.school_shift, s.status, s.entry_date, s.programs_json,
           (SELECT ROUND(100.0 * SUM(CASE WHEN ar.status IN ('presente','justificada') THEN 1 ELSE 0 END) / NULLIF(COUNT(*), 0))
@@ -3324,7 +3356,7 @@ export function registerRoutes(app: Express): void {
       )
       .all(startDate, endDate);
 
-    const families = db
+    const families = await db
       .prepare(
         `SELECT f.*, (SELECT COUNT(*) FROM students s WHERE s.family_id = f.id) as student_count
          FROM families f ORDER BY f.responsible_name ASC`
@@ -3332,7 +3364,7 @@ export function registerRoutes(app: Express): void {
       .all();
 
     const appointments = canSeeHealth
-      ? db
+      ? await db
           .prepare(
             `SELECT a.*, COALESCE(s.full_name, p.full_name) as patient_name
              FROM appointments a
@@ -3344,7 +3376,7 @@ export function registerRoutes(app: Express): void {
           .all(startDate, endDate)
       : [];
 
-    const rawProjects = db
+    const rawProjects = await db
       .prepare(
         `SELECT p.*,
           COALESCE((SELECT SUM(t.amount) FROM financial_transactions t WHERE t.project_id = p.id AND t.type = 'receita' AND t.status = 'Recebido' AND t.issue_date BETWEEN ? AND ?), 0) as period_received,
@@ -3364,7 +3396,7 @@ export function registerRoutes(app: Express): void {
         }));
 
     const transactions = canSeeFinance
-      ? db
+      ? await db
           .prepare(
             `SELECT t.*, p.name as project_name, s.trade_name as supplier_name, d.name as donor_name
              FROM financial_transactions t
@@ -3378,7 +3410,7 @@ export function registerRoutes(app: Express): void {
       : [];
 
     const donations = canSeeFinance
-      ? db
+      ? await db
           .prepare(
             `SELECT t.*, d.name as donor_name, d.donor_type, d.frequency as donor_frequency, p.name as project_name
              FROM financial_transactions t
@@ -3390,7 +3422,7 @@ export function registerRoutes(app: Express): void {
           .all(startDate, endDate)
       : [];
 
-    const volunteerHours = db
+    const volunteerHours = await db
       .prepare(
         `SELECT vh.*, v.full_name as volunteer_name, v.area, p.name as project_name
          FROM volunteer_hours vh
@@ -3415,8 +3447,8 @@ export function registerRoutes(app: Express): void {
   });
 
   // ---------------- USERS, RBAC, AUDIT & BACKUP (ADMIN ONLY) ----------------
-  app.get('/api/users', requireAuth, requireRole('admin'), (_req, res) => {
-    const rows = db
+  app.get('/api/users', requireAuth, requireRole('admin'), async (_req, res) => {
+    const rows = await db
       .prepare(
         `SELECT id, name, email, role, roles_json, requested_role, requested_roles_json, specialty, active, approval_status, approval_notes, approved_by, approved_at, created_at, last_login_at
          FROM users
@@ -3442,14 +3474,14 @@ export function registerRoutes(app: Express): void {
     );
   });
 
-  app.get('/api/users/pending-count', requireAuth, requireRole('admin'), (_req, res) => {
-    const row = db
+  app.get('/api/users/pending-count', requireAuth, requireRole('admin'), async (_req, res) => {
+    const row = await db
       .prepare(`SELECT COUNT(*) as cnt FROM users WHERE approval_status = 'pendente'`)
       .get() as { cnt: number };
     res.json({ pendingCount: row.cnt });
   });
 
-  app.post('/api/users', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  app.post('/api/users', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
     const name = safeString(req.body?.name, 160);
     const email = safeString(req.body?.email, 160).toLowerCase();
     const roles = normalizeRolesInput(req.body?.roles, req.body?.role, true);
@@ -3461,7 +3493,7 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    const dup = db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(email);
+    const dup = await db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(email);
     if (dup) {
       res.status(409).json({ error: 'Já existe um usuário com este e-mail.' });
       return;
@@ -3469,14 +3501,14 @@ export function registerRoutes(app: Express): void {
 
     const primaryRole = roles[0];
     const rolesJson = JSON.stringify(roles);
-    const r = db
+    const r = await db
       .prepare(
         `INSERT INTO users (name, email, password_hash, role, roles_json, specialty, active, approval_status, approved_by, approved_at)
          VALUES (?, ?, ?, ?, ?, ?, 1, 'aprovado', ?, datetime('now'))`
       )
       .run(name, email, hashPassword(password), primaryRole, rolesJson, specialty, req.authUser!.name);
 
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.roles.join(', '),
@@ -3486,7 +3518,7 @@ export function registerRoutes(app: Express): void {
       details: `Usuário ${name} (${email}) criado e autorizado com categorias: ${roles.join(', ')}.`,
     });
 
-    const created = db
+    const created = await db
       .prepare(
         `SELECT id, name, email, role, roles_json, requested_role, requested_roles_json, specialty, active, approval_status, approval_notes, approved_by, approved_at, created_at, last_login_at
          FROM users WHERE id = ?`
@@ -3501,9 +3533,9 @@ export function registerRoutes(app: Express): void {
     });
   });
 
-  app.post('/api/users/:id/decision', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  app.post('/api/users/:id/decision', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as
+    const existing = await db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     if (!existing) {
@@ -3539,14 +3571,14 @@ export function registerRoutes(app: Express): void {
         : String(existing.approval_notes || '');
 
     if (decision === 'aprovar') {
-      db.prepare(
+      await db.prepare(
         `UPDATE users SET
           role = ?, roles_json = ?, specialty = ?, active = 1, approval_status = 'aprovado',
           approval_notes = ?, approved_by = ?, approved_at = datetime('now')
          WHERE id = ?`
       ).run(nextPrimaryRole, nextRolesJson, nextSpecialty, notes, req.authUser!.name, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.roles.join(', '),
@@ -3556,14 +3588,14 @@ export function registerRoutes(app: Express): void {
         details: `Primeiro acesso de ${existing.name} (${existing.email}) autorizado com categorias: ${nextRoles.join(', ')}.`,
       });
     } else {
-      db.prepare(
+      await db.prepare(
         `UPDATE users SET
           active = 0, approval_status = 'recusado',
           approval_notes = ?, approved_by = ?, approved_at = datetime('now')
          WHERE id = ?`
       ).run(notes, req.authUser!.name, id);
 
-      logAudit({
+      await logAudit({
         userId: req.authUser!.id,
         userName: req.authUser!.name,
         userRole: req.authUser!.roles.join(', '),
@@ -3577,9 +3609,9 @@ export function registerRoutes(app: Express): void {
     res.json({ ok: true, roles: nextRoles });
   });
 
-  app.patch('/api/users/:id', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  app.patch('/api/users/:id', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
     const id = Number(req.params.id);
-    const existing = db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as
+    const existing = await db.prepare(`SELECT * FROM users WHERE id = ?`).get(id) as
       | Record<string, unknown>
       | undefined;
     if (!existing) {
@@ -3617,7 +3649,7 @@ export function registerRoutes(app: Express): void {
       return;
     }
 
-    db.prepare(`UPDATE users SET role = ?, roles_json = ?, active = ?, specialty = ? WHERE id = ?`).run(
+    await db.prepare(`UPDATE users SET role = ?, roles_json = ?, active = ?, specialty = ? WHERE id = ?`).run(
       primaryRole,
       rolesJson,
       active,
@@ -3626,13 +3658,13 @@ export function registerRoutes(app: Express): void {
     );
 
     if (typeof req.body?.newPassword === 'string' && req.body.newPassword.length >= 6) {
-      db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
+      await db.prepare(`UPDATE users SET password_hash = ? WHERE id = ?`).run(
         hashPassword(req.body.newPassword),
         id
       );
     }
 
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.roles.join(', '),
@@ -3645,12 +3677,12 @@ export function registerRoutes(app: Express): void {
     res.json({ ok: true, roles: nextRoles });
   });
 
-  app.get('/api/audit-logs', requireAuth, requireRole('admin', 'diretoria'), (_req, res) => {
-    const rows = db.prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 150`).all();
+  app.get('/api/audit-logs', requireAuth, requireRole('admin', 'diretoria'), async (_req, res) => {
+    const rows = await db.prepare(`SELECT * FROM audit_logs ORDER BY id DESC LIMIT 150`).all();
     res.json(rows);
   });
 
-  app.get('/api/backup', requireAuth, requireRole('admin'), (req: AuthRequest, res) => {
+  app.get('/api/backup', requireAuth, requireRole('admin'), async (req: AuthRequest, res) => {
     const tables = [
       'families',
       'projects',
@@ -3678,10 +3710,10 @@ export function registerRoutes(app: Express): void {
       institution: 'Instituto SER — Gestão Integrada',
     };
     for (const tbl of tables) {
-      snapshot[tbl] = db.prepare(`SELECT * FROM ${tbl}`).all();
+      snapshot[tbl] = await db.prepare(`SELECT * FROM ${tbl}`).all();
     }
 
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.role,
@@ -3696,10 +3728,10 @@ export function registerRoutes(app: Express): void {
   });
 
   // Log client-triggered PDF/Excel exports cleanly
-  app.post('/api/audit-export', requireAuth, (req: AuthRequest, res: Response) => {
+  app.post('/api/audit-export', requireAuth, async (req: AuthRequest, res: Response) => {
     const reportName = safeString(req.body?.reportName, 120) || 'Relatório Institucional';
     const format = safeString(req.body?.format, 20) || 'PDF';
-    logAudit({
+    await logAudit({
       userId: req.authUser!.id,
       userName: req.authUser!.name,
       userRole: req.authUser!.role,

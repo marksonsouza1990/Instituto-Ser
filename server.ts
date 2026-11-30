@@ -1,9 +1,10 @@
 import express from 'express';
 import fs from 'node:fs';
 import path from 'node:path';
-import { createApiApp } from './server/app.ts';
+import { createApiApp, ensureDatabaseReady } from './server/app.ts';
 
 async function startServer() {
+  await ensureDatabaseReady();
   const app = createApiApp();
 
   const distDir = path.resolve(process.cwd(), 'dist');

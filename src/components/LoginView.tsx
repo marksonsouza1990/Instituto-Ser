@@ -302,7 +302,7 @@ export function LoginView({
                 role="alert"
                 className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed"
               >
-                <strong>Ambiente serverless detectado (Vercel):</strong> esta hospedagem executa múltiplas instâncias sem disco compartilhado para SQLite, o que faz a sessão e os cadastros expirarem entre requisições. Para uso real com gravação permanente via GitHub, publique em um servidor Node.js contínuo (como Render, Railway ou VPS) ou use o link publicado pelo AI Studio.
+                <strong>Supabase ainda não conectado na Vercel:</strong> sem o banco configurado, a Vercel usa armazenamento temporário por instância. Conecte o <strong>Supabase</strong> no painel da Vercel (ou adicione <code className="font-mono bg-amber-100 px-1 rounded">DATABASE_URL</code> / <code className="font-mono bg-amber-100 px-1 rounded">POSTGRES_URL</code> e <code className="font-mono bg-amber-100 px-1 rounded">SESSION_SECRET</code> nas Environment Variables) e faça um Redeploy.
               </div>
             )}
 

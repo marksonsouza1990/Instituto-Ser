@@ -234,7 +234,9 @@ export default function App() {
     setSessionToken(null);
     setUser(null);
     setPendingApprovalsCount(0);
+    setSessionExpiredMessage(null);
     setActiveTab('dashboard');
+    void checkAuthStatus();
   }
 
   if (bootstrapped === null) {
