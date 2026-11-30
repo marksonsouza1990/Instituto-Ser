@@ -6,7 +6,9 @@ import { ROLE_LABELS, type AuthUser, type UserRole } from '../types';
 
 interface LoginViewProps {
   bootstrapped: boolean;
+  ephemeralStorage?: boolean;
   apiStatusError?: string | null;
+  sessionExpiredMessage?: string | null;
   onRetryConnection?: () => Promise<void> | void;
   onAuthenticated: (user: AuthUser) => void;
 }
@@ -47,7 +49,9 @@ const REQUESTABLE_ROLES: UserRole[] = [
 
 export function LoginView({
   bootstrapped,
+  ephemeralStorage = false,
   apiStatusError,
+  sessionExpiredMessage,
   onRetryConnection,
   onAuthenticated,
 }: LoginViewProps) {
@@ -293,6 +297,15 @@ export function LoginView({
               </p>
             </div>
 
+            {ephemeralStorage && (
+              <div
+                role="alert"
+                className="mb-4 p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-900 leading-relaxed"
+              >
+                <strong>Ambiente serverless detectado (Vercel):</strong> esta hospedagem executa múltiplas instâncias sem disco compartilhado para SQLite, o que faz a sessão e os cadastros expirarem entre requisições. Para uso real com gravação permanente via GitHub, publique em um servidor Node.js contínuo (como Render, Railway ou VPS) ou use o link publicado pelo AI Studio.
+              </div>
+            )}
+
             {apiStatusError && !error && (
               <div
                 role="alert"
@@ -319,12 +332,12 @@ export function LoginView({
               </div>
             )}
 
-            {error && (
+            {(error || sessionExpiredMessage) && (
               <div
                 role="alert"
                 className="mb-4 p-3 rounded-lg bg-red-50 border border-red-200 text-xs text-red-800"
               >
-                {error}
+                {error || sessionExpiredMessage}
               </div>
             )}
 

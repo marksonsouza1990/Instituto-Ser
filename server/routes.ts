@@ -92,9 +92,13 @@ export function registerRoutes(app: Express): void {
     const hasEnvPasscode = Boolean(
       process.env.ADMIN_PASSCODE && process.env.ADMIN_PASSCODE.trim().length > 0
     );
+    const ephemeralStorage =
+      (process.env.VERCEL === '1' || Boolean(process.env.VERCEL_ENV)) &&
+      !process.env.SQLITE_DATA_DIR?.trim();
     res.json({
       bootstrapped: isAdminBootstrapped(),
       hasEnvPasscode,
+      ephemeralStorage,
     });
   });
 

@@ -1,4 +1,5 @@
 let memoryToken: string | null = null;
+let unauthorizedHandler: ((message: string) => void) | null = null;
 
 export function setSessionToken(token: string | null): void {
   memoryToken = token;
@@ -6,6 +7,10 @@ export function setSessionToken(token: string | null): void {
 
 export function getSessionToken(): string | null {
   return memoryToken;
+}
+
+export function setUnauthorizedHandler(handler: ((message: string) => void) | null): void {
+  unauthorizedHandler = handler;
 }
 
 export class ApiError extends Error {
@@ -26,6 +31,7 @@ export async function apiRequest<T>(
   path: string,
   options: RequestInit = {}
 ): Promise<T> {
+  const hadToken = Boolean(memoryToken);
   const headers = new Headers(options.headers || {});
   if (!headers.has('Content-Type') && options.body && typeof options.body === 'string') {
     headers.set('Content-Type', 'application/json');
@@ -80,6 +86,9 @@ export async function apiRequest<T>(
     if (!apiErrorMsg && isNonJson) {
       const snippetPart = bodySnippet ? ` · Resposta: "${bodySnippet}"` : '';
       message = `Serviço da API indisponível (${status} em ${resolvedUrl} · tipo: ${contentType || 'desconhecido'}${snippetPart}). Recarregue a página ou abra pela URL de desenvolvimento do aplicativo.`;
+    }
+    if (status === 401 && hadToken && !path.startsWith('/api/auth/login') && unauthorizedHandler) {
+      unauthorizedHandler(message);
     }
     throw new ApiError(message, status, isNonJson, resolvedUrl);
   }

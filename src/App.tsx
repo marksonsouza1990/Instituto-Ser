@@ -19,7 +19,7 @@ import {
   Menu,
   X,
 } from 'lucide-react';
-import { apiRequest, setSessionToken } from './lib/api';
+import { apiRequest, setSessionToken, setUnauthorizedHandler } from './lib/api';
 import { BrandLogo, BrandStrip } from './components/BrandLogo';
 import { LoginView } from './components/LoginView';
 import { DashboardView } from './components/DashboardView';
@@ -165,7 +165,9 @@ const NAV_ITEMS: NavItem[] = [
 
 export default function App() {
   const [bootstrapped, setBootstrapped] = useState<boolean | null>(null);
+  const [ephemeralStorage, setEphemeralStorage] = useState(false);
   const [apiStatusError, setApiStatusError] = useState<string | null>(null);
+  const [sessionExpiredMessage, setSessionExpiredMessage] = useState<string | null>(null);
   const [user, setUser] = useState<AuthUser | null>(null);
   const [activeTab, setActiveTab] = useState<string>('dashboard');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
@@ -177,8 +179,11 @@ export default function App() {
   async function checkAuthStatus() {
     setApiStatusError(null);
     try {
-      const res = await apiRequest<{ bootstrapped: boolean }>('/api/auth/status');
+      const res = await apiRequest<{ bootstrapped: boolean; ephemeralStorage?: boolean }>(
+        '/api/auth/status'
+      );
       setBootstrapped(res.bootstrapped);
+      setEphemeralStorage(Boolean(res.ephemeralStorage));
       setApiStatusError(null);
     } catch (err) {
       setBootstrapped((prev) => (prev === null ? true : prev));
@@ -192,6 +197,18 @@ export default function App() {
 
   useEffect(() => {
     void checkAuthStatus();
+  }, []);
+
+  useEffect(() => {
+    setUnauthorizedHandler((msg) => {
+      setSessionToken(null);
+      setUser(null);
+      setPendingApprovalsCount(0);
+      setActiveTab('dashboard');
+      setSessionExpiredMessage(msg);
+      void checkAuthStatus();
+    });
+    return () => setUnauthorizedHandler(null);
   }, []);
 
   useEffect(() => {
@@ -232,12 +249,15 @@ export default function App() {
     return (
       <LoginView
         bootstrapped={bootstrapped}
+        ephemeralStorage={ephemeralStorage}
         apiStatusError={apiStatusError}
+        sessionExpiredMessage={sessionExpiredMessage}
         onRetryConnection={checkAuthStatus}
         onAuthenticated={(loggedUser) => {
           setUser(loggedUser);
           setBootstrapped(true);
           setApiStatusError(null);
+          setSessionExpiredMessage(null);
           setActiveTab('dashboard');
         }}
       />
