@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react';
 import {
+  AlertTriangle,
   Building2,
   Calendar,
   Edit3,
@@ -62,6 +63,7 @@ export function CadastrosView({ role }: { role: RoleInput }) {
 
   const canEditVolunteers = hasAnyRole(role, ['admin', 'coordenacao_social', 'diretoria']);
   const canEditActivities = hasAnyRole(role, ['admin', 'diretoria', 'coordenacao_social', 'professor']);
+  const canDeleteActivities = hasAnyRole(role, ['admin', 'diretoria', 'coordenacao_social']);
   const canEditDonors = hasAnyRole(role, ['admin', 'financeiro', 'diretoria', 'coordenacao_social']);
   const canEditSuppliers = hasAnyRole(role, FINANCE_ROLES);
   const canEditProjects = hasAnyRole(role, ['admin', 'diretoria', 'coordenacao_social']);
@@ -106,6 +108,12 @@ export function CadastrosView({ role }: { role: RoleInput }) {
   // Active modal state
   const [modalMode, setModalMode] = useState<'create' | 'edit' | null>(null);
   const [editingId, setEditingId] = useState<number | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<{
+    tab: RegistryTab;
+    id: number;
+    label: string;
+  } | null>(null);
+  const [deleting, setDeleting] = useState(false);
 
   // Forms
   const [volForm, setVolForm] = useState({
@@ -637,29 +645,113 @@ export function CadastrosView({ role }: { role: RoleInput }) {
     }
   }
 
-  async function handleDeleteActivityType(id: number, name: string) {
+  const DELETE_META: Record<
+    RegistryTab,
+    { endpoint: (id: number) => string; noun: string; impactWarning: string }
+  > = {
+    voluntarios: {
+      endpoint: (id) => `/api/volunteers/${id}`,
+      noun: 'Voluntário',
+      impactWarning: 'O registro de horas voluntárias vinculado a este cadastro também será removido.',
+    },
+    tipos_atividades: {
+      endpoint: (id) => `/api/activity-types/${id}`,
+      noun: 'Tipo de atividade',
+      impactWarning: 'As turmas vinculadas permanecerão ativas, porém sem tipo de atividade associado.',
+    },
+    turmas: {
+      endpoint: (id) => `/api/attendance/classes/${id}`,
+      noun: 'Turma/oficina',
+      impactWarning: 'As matrículas e registros de frequência desta turma também serão excluídos.',
+    },
+    doadores: {
+      endpoint: (id) => `/api/donors/${id}`,
+      noun: 'Doador',
+      impactWarning: 'Os lançamentos financeiros já registrados serão preservados sem vínculo com este doador.',
+    },
+    fornecedores: {
+      endpoint: (id) => `/api/suppliers/${id}`,
+      noun: 'Fornecedor',
+      impactWarning: 'Os lançamentos financeiros já registrados serão preservados sem vínculo com este fornecedor.',
+    },
+    projetos: {
+      endpoint: (id) => `/api/projects/${id}`,
+      noun: 'Projeto',
+      impactWarning: 'Turmas, eventos e lançamentos associados continuarão no sistema sem vínculo com este projeto.',
+    },
+    familias: {
+      endpoint: (id) => `/api/families/${id}`,
+      noun: 'Família',
+      impactWarning: 'Os alunos vinculados permanecerão cadastrados normalmente, apenas sem vínculo familiar.',
+    },
+    alunos: {
+      endpoint: (id) => `/api/students/${id}`,
+      noun: 'Aluno',
+      impactWarning: 'Frequência, evoluções pedagógicas e eventual vínculo clínico deste aluno serão removidos.',
+    },
+    pacientes: {
+      endpoint: (id) => `/api/patients/${id}`,
+      noun: 'Paciente',
+      impactWarning: 'Agendamentos e prontuários clínicos deste paciente também serão excluídos.',
+    },
+    eventos: {
+      endpoint: (id) => `/api/events/${id}`,
+      noun: 'Evento',
+      impactWarning: 'O evento será removido permanentemente da agenda institucional.',
+    },
+  };
+
+  function requestDeleteItem(tab: RegistryTab, id: number, label: string) {
+    setError(null);
+    setSuccessMsg(null);
+    setDeleteTarget({ tab, id, label });
+  }
+
+  async function handleConfirmDelete() {
+    if (!deleteTarget) return;
+    const meta = DELETE_META[deleteTarget.tab];
+    setDeleting(true);
     setError(null);
     setSuccessMsg(null);
     try {
-      await apiRequest(`/api/activity-types/${id}`, { method: 'DELETE' });
-      setSuccessMsg(`Tipo de atividade "${name}" removido.`);
+      await apiRequest(meta.endpoint(deleteTarget.id), { method: 'DELETE' });
+      setSuccessMsg(`${meta.noun} "${deleteTarget.label}" excluído com sucesso.`);
+      setDeleteTarget(null);
+      setModalMode(null);
+      setEditingId(null);
       await loadAll();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao remover tipo de atividade.');
+      setError(err instanceof Error ? err.message : 'Erro ao excluir cadastro.');
+      setDeleteTarget(null);
+    } finally {
+      setDeleting(false);
     }
   }
 
-  async function handleDeleteEvent(id: number, title: string) {
-    setError(null);
-    setSuccessMsg(null);
-    try {
-      await apiRequest(`/api/events/${id}`, { method: 'DELETE' });
-      setSuccessMsg(`Evento "${title}" removido.`);
-      await loadAll();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Erro ao remover evento.');
-    }
+  function getEditingLabel(): string {
+    if (activeTab === 'voluntarios') return volForm.full_name;
+    if (activeTab === 'tipos_atividades') return actForm.name;
+    if (activeTab === 'turmas') return classForm.name;
+    if (activeTab === 'doadores') return donorForm.name;
+    if (activeTab === 'fornecedores') return supForm.trade_name || supForm.legal_name;
+    if (activeTab === 'projetos') return projForm.name;
+    if (activeTab === 'familias') return famForm.responsible_name;
+    if (activeTab === 'alunos') return stuForm.full_name;
+    if (activeTab === 'pacientes') return patForm.full_name;
+    return evtForm.title;
   }
+
+  const canDeleteCurrentTab =
+    (activeTab === 'voluntarios' && canEditVolunteers) ||
+    (activeTab === 'tipos_atividades' && canDeleteActivities) ||
+    (activeTab === 'turmas' && canEditActivities) ||
+    (activeTab === 'doadores' && canEditDonors) ||
+    (activeTab === 'fornecedores' && canEditSuppliers) ||
+    (activeTab === 'projetos' && canEditProjects) ||
+    (activeTab === 'familias' && canEditFamilies) ||
+    (activeTab === 'alunos' && canEditStudents) ||
+    (activeTab === 'pacientes' && canEditPatients) ||
+    (activeTab === 'eventos' && canEditEvents);
 
   const canCreateCurrentTab =
     (activeTab === 'voluntarios' && canEditVolunteers) ||
@@ -789,15 +881,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                           <div className="text-[11px] text-[#0E5A75]">{v.project_name || 'Geral'}</div>
                         </td>
                         <td className="py-3 px-4 font-medium text-[#144A47] capitalize">{v.status}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditVolunteers && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(v)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(v)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('voluntarios', v.id, v.full_name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -842,10 +943,10 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                               <Edit3 className="w-3.5 h-3.5" /> Editar
                             </button>
                           )}
-                          {canEditVolunteers && (
+                          {canDeleteActivities && (
                             <button
                               type="button"
-                              onClick={() => handleDeleteActivityType(a.id, a.name)}
+                              onClick={() => requestDeleteItem('tipos_atividades', a.id, a.name)}
                               className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
                             >
                               <Trash2 className="w-3.5 h-3.5" /> Excluir
@@ -890,15 +991,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                         </td>
                         <td className="py-3 px-4">{c.shift}</td>
                         <td className="py-3 px-4 text-right font-mono tabular-nums">{c.student_count ?? 0}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditActivities && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(c)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(c)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('turmas', c.id, c.name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -938,15 +1048,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                           <div className="text-[11px] text-slate-500">{d.email}</div>
                         </td>
                         <td className="py-3 px-4 font-medium text-[#144A47] capitalize">{d.status}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditDonors && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(d)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(d)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('doadores', d.id, d.name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -985,15 +1104,26 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                           <div className="text-[11px] font-mono text-slate-500">{s.phone}</div>
                         </td>
                         <td className="py-3 px-4 font-medium text-[#144A47] capitalize">{s.status}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditSuppliers && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(s)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(s)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  requestDeleteItem('fornecedores', s.id, s.trade_name || s.legal_name)
+                                }
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1028,15 +1158,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                           {p.beneficiaries_count} / {p.target_beneficiaries}
                         </td>
                         <td className="py-3 px-4 font-medium text-[#144A47]">{p.status}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditProjects && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(p)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(p)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('projetos', p.id, p.name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1079,15 +1218,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                         <td className="py-3 px-4 text-[#144A47] font-medium">
                           {f.active === 1 ? 'Ativa' : 'Inativa'}
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditFamilies && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(f)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(f)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('familias', f.id, f.responsible_name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1130,15 +1278,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                         <td className="py-3 px-4 font-medium text-[#144A47] capitalize">
                           {s.status.replace('_', ' ')}
                         </td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditStudents && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(s)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(s)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('alunos', s.id, s.full_name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1180,15 +1337,24 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                           <div className="text-[11px] text-slate-500">{p.responsible_professional}</div>
                         </td>
                         <td className="py-3 px-4 font-medium text-[#144A47]">{p.follow_up_status}</td>
-                        <td className="py-3 px-4 text-right">
+                        <td className="py-3 px-4 text-right whitespace-nowrap space-x-3">
                           {canEditPatients && (
-                            <button
-                              type="button"
-                              onClick={() => openEditItem(p)}
-                              className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                            >
-                              <Edit3 className="w-3.5 h-3.5" /> Editar
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => openEditItem(p)}
+                                className="inline-flex items-center gap-1 text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                              >
+                                <Edit3 className="w-3.5 h-3.5" /> Editar
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => requestDeleteItem('pacientes', p.id, p.full_name)}
+                                className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" /> Excluir
+                              </button>
+                            </>
                           )}
                         </td>
                       </tr>
@@ -1234,7 +1400,7 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                               </button>
                               <button
                                 type="button"
-                                onClick={() => handleDeleteEvent(ev.id, ev.title)}
+                                onClick={() => requestDeleteItem('eventos', ev.id, ev.title)}
                                 className="inline-flex items-center gap-1 text-red-700 hover:underline font-medium cursor-pointer"
                               >
                                 <Trash2 className="w-3.5 h-3.5" /> Excluir
@@ -2172,22 +2338,85 @@ export function CadastrosView({ role }: { role: RoleInput }) {
                 </div>
               )}
 
-              <div className="pt-4 flex justify-end gap-2 border-t border-slate-100">
-                <button
-                  type="button"
-                  onClick={() => setModalMode(null)}
-                  className="py-2 px-4 border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
-                >
-                  Cancelar
-                </button>
-                <button
-                  type="submit"
-                  className="py-2 px-4 bg-[#144A47] hover:bg-[#0E3735] text-white font-medium rounded-lg cursor-pointer"
-                >
-                  Salvar Alterações
-                </button>
+              <div className="pt-4 flex flex-wrap items-center justify-between gap-2 border-t border-slate-100">
+                <div>
+                  {modalMode === 'edit' && editingId != null && canDeleteCurrentTab && (
+                    <button
+                      type="button"
+                      onClick={() => requestDeleteItem(activeTab, editingId, getEditingLabel() || `#${editingId}`)}
+                      className="inline-flex items-center gap-1.5 py-2 px-3 border border-red-200 bg-red-50 hover:bg-red-100 text-red-700 font-medium rounded-lg cursor-pointer"
+                    >
+                      <Trash2 className="w-3.5 h-3.5" />
+                      Excluir Cadastro
+                    </button>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setModalMode(null)}
+                    className="py-2 px-4 border border-slate-300 rounded-lg text-slate-700 cursor-pointer"
+                  >
+                    Cancelar
+                  </button>
+                  <button
+                    type="submit"
+                    className="py-2 px-4 bg-[#144A47] hover:bg-[#0E3735] text-white font-medium rounded-lg cursor-pointer"
+                  >
+                    Salvar Alterações
+                  </button>
+                </div>
               </div>
             </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deleteTarget && (
+        <div className="fixed inset-0 z-[60] bg-slate-950/50 flex items-center justify-center p-4">
+          <div className="bg-white border border-slate-200 rounded-xl w-full max-w-md p-6 shadow-xl space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-full bg-red-50 border border-red-200 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5 text-red-600" />
+              </div>
+              <div className="space-y-1">
+                <h3 className="font-display text-base font-bold text-slate-900">
+                  Confirmar exclusão de cadastro
+                </h3>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Deseja realmente excluir{' '}
+                  <span className="font-semibold text-slate-900">
+                    {DELETE_META[deleteTarget.tab].noun.toLowerCase()} &ldquo;{deleteTarget.label}&rdquo;
+                  </span>
+                  ?
+                </p>
+              </div>
+            </div>
+
+            <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-[11px] text-amber-900 leading-relaxed">
+              {DELETE_META[deleteTarget.tab].impactWarning} Esta ação não poderá ser desfeita.
+            </div>
+
+            <div className="flex justify-end gap-2 pt-2 border-t border-slate-100 text-xs">
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={() => setDeleteTarget(null)}
+                className="py-2 px-4 border border-slate-300 rounded-lg text-slate-700 hover:bg-slate-50 cursor-pointer disabled:opacity-50"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deleting}
+                onClick={handleConfirmDelete}
+                className="inline-flex items-center gap-1.5 py-2 px-4 bg-red-600 hover:bg-red-700 text-white font-medium rounded-lg cursor-pointer disabled:opacity-50"
+              >
+                <Trash2 className="w-3.5 h-3.5" />
+                {deleting ? 'Excluindo...' : 'Confirmar Exclusão'}
+              </button>
+            </div>
           </div>
         </div>
       )}

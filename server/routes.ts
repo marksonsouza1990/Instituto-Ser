@@ -1081,6 +1081,40 @@ export function registerRoutes(rawApp: Express): void {
     }
   );
 
+  app.delete(
+    '/api/families/:id',
+    requireAuth,
+    requireRole('admin', 'coordenacao_social', 'diretoria'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM families WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Família não encontrada.' });
+        return;
+      }
+
+      await db.prepare(`DELETE FROM families WHERE id = ?`).run(id);
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'families',
+        entityId: id,
+        details: `Cadastro familiar de ${String(existing.responsible_name)} excluído.`,
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
   // ---------------- STUDENTS ----------------
   app.get('/api/students', requireAuth, async (_req, res) => {
     const rows = await db
@@ -1361,6 +1395,51 @@ export function registerRoutes(rawApp: Express): void {
         entityType: 'students',
         entityId: id,
         details: `Ficha do aluno ${full_name} atualizada.`,
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
+  app.delete(
+    '/api/students/:id',
+    requireAuth,
+    requireRole('admin', 'coordenacao_social', 'professor'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM students WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Aluno não encontrado.' });
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .prepare(
+            `UPDATE documents SET person_id = NULL
+             WHERE person_type = 'paciente' AND person_id IN (SELECT id FROM patients WHERE student_id = ?)`
+          )
+          .run(id);
+        await tx
+          .prepare(`UPDATE documents SET person_id = NULL WHERE person_type = 'aluno' AND person_id = ?`)
+          .run(id);
+        await tx.prepare(`DELETE FROM students WHERE id = ?`).run(id);
+      });
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'students',
+        entityId: id,
+        details: `Cadastro do aluno ${String(existing.full_name)} excluído.`,
       });
 
       res.json({ ok: true });
@@ -1680,6 +1759,45 @@ export function registerRoutes(rawApp: Express): void {
       });
 
       res.json(await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id));
+    }
+  );
+
+  app.delete(
+    '/api/patients/:id',
+    requireAuth,
+    requireRole(...HEALTH_ROLES),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM patients WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Paciente não encontrado.' });
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .prepare(`UPDATE documents SET person_id = NULL WHERE person_type = 'paciente' AND person_id = ?`)
+          .run(id);
+        await tx.prepare(`DELETE FROM patients WHERE id = ?`).run(id);
+      });
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'patients',
+        entityId: id,
+        details: `Cadastro do paciente ${String(existing.full_name)} excluído.`,
+      });
+
+      res.json({ ok: true });
     }
   );
 
@@ -2073,6 +2191,40 @@ export function registerRoutes(rawApp: Express): void {
     }
   );
 
+  app.delete(
+    '/api/projects/:id',
+    requireAuth,
+    requireRole('admin', 'diretoria', 'coordenacao_social'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM projects WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Projeto não encontrado.' });
+        return;
+      }
+
+      await db.prepare(`DELETE FROM projects WHERE id = ?`).run(id);
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'projects',
+        entityId: id,
+        details: `Projeto ${String(existing.name)} excluído.`,
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
   // ---------------- SUPPLIERS (ADMIN & FINANCEIRO ONLY) ----------------
   app.get('/api/suppliers', requireAuth, requireRole(...FINANCE_ROLES), async (_req: AuthRequest, res) => {
     const rows = await db
@@ -2215,6 +2367,45 @@ export function registerRoutes(rawApp: Express): void {
     }
   );
 
+  app.delete(
+    '/api/suppliers/:id',
+    requireAuth,
+    requireRole(...FINANCE_ROLES),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM suppliers WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Fornecedor não encontrado.' });
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .prepare(`UPDATE documents SET person_id = NULL WHERE person_type = 'fornecedor' AND person_id = ?`)
+          .run(id);
+        await tx.prepare(`DELETE FROM suppliers WHERE id = ?`).run(id);
+      });
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'suppliers',
+        entityId: id,
+        details: `Fornecedor ${String(existing.trade_name || existing.legal_name)} excluído.`,
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
   // ---------------- DONORS ----------------
   app.get('/api/donors', requireAuth, async (req: AuthRequest, res) => {
     const canSeeFinance = hasUserRole(req.authUser, FINANCE_ROLES);
@@ -2344,6 +2535,40 @@ export function registerRoutes(rawApp: Express): void {
       });
 
       res.json(await db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id));
+    }
+  );
+
+  app.delete(
+    '/api/donors/:id',
+    requireAuth,
+    requireRole('admin', 'financeiro', 'diretoria', 'coordenacao_social'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM donors WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Doador/apoiador não encontrado.' });
+        return;
+      }
+
+      await db.prepare(`DELETE FROM donors WHERE id = ?`).run(id);
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'donors',
+        entityId: id,
+        details: `Doador ${String(existing.name)} excluído.`,
+      });
+
+      res.json({ ok: true });
     }
   );
 
@@ -2650,6 +2875,45 @@ export function registerRoutes(rawApp: Express): void {
     }
   );
 
+  app.delete(
+    '/api/volunteers/:id',
+    requireAuth,
+    requireRole('admin', 'coordenacao_social', 'diretoria'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM volunteers WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Voluntário não encontrado.' });
+        return;
+      }
+
+      await db.transaction(async (tx) => {
+        await tx
+          .prepare(`UPDATE documents SET person_id = NULL WHERE person_type = 'voluntario' AND person_id = ?`)
+          .run(id);
+        await tx.prepare(`DELETE FROM volunteers WHERE id = ?`).run(id);
+      });
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'volunteers',
+        entityId: id,
+        details: `Cadastro do voluntário ${String(existing.full_name)} excluído.`,
+      });
+
+      res.json({ ok: true });
+    }
+  );
+
   app.get('/api/volunteers/hours', requireAuth, async (_req, res) => {
     const rows = await db
       .prepare(
@@ -2931,6 +3195,40 @@ export function registerRoutes(rawApp: Express): void {
       });
 
       res.json(await db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id));
+    }
+  );
+
+  app.delete(
+    '/api/attendance/classes/:id',
+    requireAuth,
+    requireRole('admin', 'diretoria', 'coordenacao_social', 'professor'),
+    async (req: AuthRequest, res) => {
+      const id = Number(req.params.id);
+      if (!Number.isInteger(id) || id <= 0) {
+        res.status(400).json({ error: 'ID inválido.' });
+        return;
+      }
+      const existing = await db.prepare(`SELECT * FROM attendance_classes WHERE id = ?`).get(id) as
+        | Record<string, unknown>
+        | undefined;
+      if (!existing) {
+        res.status(404).json({ error: 'Turma/oficina não encontrada.' });
+        return;
+      }
+
+      await db.prepare(`DELETE FROM attendance_classes WHERE id = ?`).run(id);
+
+      await logAudit({
+        userId: req.authUser!.id,
+        userName: req.authUser!.name,
+        userRole: req.authUser!.role,
+        action: 'DELETE',
+        entityType: 'attendance_classes',
+        entityId: id,
+        details: `Turma/oficina "${String(existing.name)}" excluída.`,
+      });
+
+      res.json({ ok: true });
     }
   );
 
