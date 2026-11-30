@@ -1,20 +1,53 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 
-const dataDir = path.resolve(process.cwd(), 'data');
-if (!fs.existsSync(dataDir)) {
-  fs.mkdirSync(dataDir, { recursive: true });
+function resolveWritableDataDir(): string {
+  const customDir = process.env.SQLITE_DATA_DIR?.trim();
+  const isServerless =
+    process.env.VERCEL === '1' ||
+    Boolean(process.env.VERCEL_ENV) ||
+    Boolean(process.env.AWS_LAMBDA_FUNCTION_NAME);
+
+  const candidates = customDir
+    ? [path.resolve(customDir), path.join(os.tmpdir(), 'instituto_ser_data')]
+    : isServerless
+      ? [path.join(os.tmpdir(), 'instituto_ser_data')]
+      : [path.resolve(process.cwd(), 'data'), path.join(os.tmpdir(), 'instituto_ser_data')];
+
+  for (const dir of candidates) {
+    try {
+      if (!fs.existsSync(dir)) {
+        fs.mkdirSync(dir, { recursive: true });
+      }
+      fs.accessSync(dir, fs.constants.W_OK);
+      return dir;
+    } catch {
+      // Try next candidate if directory is read-only
+    }
+  }
+  return os.tmpdir();
 }
 
+const dataDir = resolveWritableDataDir();
 const dbPath = path.join(dataDir, 'instituto_ser.sqlite');
 export const db = new DatabaseSync(dbPath);
 
-db.exec('PRAGMA journal_mode = WAL;');
+try {
+  db.exec('PRAGMA journal_mode = WAL;');
+} catch {
+  // Fallback to default journal mode if WAL is unsupported
+}
 db.exec('PRAGMA foreign_keys = ON;');
 
 export function initSchema(): void {
   db.exec(`
+    CREATE TABLE IF NOT EXISTS system_config (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    );
+
     CREATE TABLE IF NOT EXISTS users (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       name TEXT NOT NULL,

@@ -4,11 +4,33 @@ import { db } from './db.ts';
 import type { UserRole } from '../src/types.ts';
 
 const EPHEMERAL_SECRET = crypto.randomBytes(32).toString('hex');
+let cachedDbSecret: string | null = null;
 
 function getSessionSecret(): string {
-  return process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0
-    ? process.env.SESSION_SECRET.trim()
-    : EPHEMERAL_SECRET;
+  if (process.env.SESSION_SECRET && process.env.SESSION_SECRET.trim().length > 0) {
+    return process.env.SESSION_SECRET.trim();
+  }
+  if (cachedDbSecret) return cachedDbSecret;
+  try {
+    const existing = db
+      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
+      .get() as { value: string } | undefined;
+    if (existing?.value) {
+      cachedDbSecret = existing.value;
+      return existing.value;
+    }
+    const generated = crypto.randomBytes(32).toString('hex');
+    db.prepare(`INSERT OR IGNORE INTO system_config (key, value) VALUES ('session_secret', ?)`).run(
+      generated
+    );
+    const saved = db
+      .prepare(`SELECT value FROM system_config WHERE key = 'session_secret'`)
+      .get() as { value: string } | undefined;
+    cachedDbSecret = saved?.value || generated;
+    return cachedDbSecret;
+  } catch {
+    return EPHEMERAL_SECRET;
+  }
 }
 
 export function hashPassword(password: string): string {
