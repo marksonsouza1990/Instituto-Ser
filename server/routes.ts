@@ -141,26 +141,6 @@ export function registerRoutes(app: Express): void {
       last_login_at: string | null;
     };
 
-    // Seed initial clinical sample records authored by the bootstrapped admin if empty
-    const medCount = db.prepare(`SELECT COUNT(*) as cnt FROM medical_records`).get() as { cnt: number };
-    if (medCount.cnt === 0) {
-      const pat1 = db.prepare(`SELECT id FROM patients ORDER BY id ASC LIMIT 1`).get() as { id: number } | undefined;
-      if (pat1) {
-        db.prepare(`
-          INSERT INTO medical_records (patient_id, author_id, author_name, specialty, evolution_text, professional_notes, referrals, lgpd_consent_verified, recorded_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?, 1, '2026-11-18')
-        `).run(
-          pat1.id,
-          uid,
-          'Dra. Beatriz Alencar (Registro Clínico)',
-          'Psicologia',
-          'Criança apresentou excelente vinculação terapêutica nas atividades lúdicas. Observa-se melhora na autorregulação emocional durante tarefas escolares.',
-          'Manter sessões quinzenais e alinhar devolutiva com a professora de reforço.',
-          'Sem necessidade de encaminhamento externo no momento.'
-        );
-      }
-    }
-
     logAudit({
       userId: uid,
       userName: name,
@@ -3026,7 +3006,6 @@ export function registerRoutes(app: Express): void {
     requireAuth,
     requireRole('admin', 'diretoria', 'financeiro', 'coordenacao_social', 'saude', 'psicologo', 'medico', 'professor'),
     (req: AuthRequest, res) => {
-      const callerRole = req.authUser!.role;
       const title = safeString(req.body?.title, 180);
       const category = safeString(req.body?.category, 80);
       const person_type = safeString(req.body?.person_type, 30) || 'geral';

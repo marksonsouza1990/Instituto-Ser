@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Eye, EyeOff, Lock, Mail, ShieldCheck, User, UserPlus } from 'lucide-react';
 import { apiRequest, setSessionToken } from '../lib/api';
 import { BrandLogo, BrandStrip, OfficialLogoImage } from './BrandLogo';
@@ -55,12 +55,14 @@ export function LoginView({
     bootstrapped ? 'login' : 'bootstrap'
   );
   const [retryingConnection, setRetryingConnection] = useState(false);
+  const prevBootstrappedRef = useRef(bootstrapped);
 
   useEffect(() => {
-    if (!bootstrapped && mode === 'login') {
+    if (prevBootstrappedRef.current && !bootstrapped) {
       setMode('bootstrap');
     }
-  }, [bootstrapped, mode]);
+    prevBootstrappedRef.current = bootstrapped;
+  }, [bootstrapped]);
   const [name, setName] = useState('');
   const [email, setEmail] = useState('');
   const [requestedRoles, setRequestedRoles] = useState<UserRole[]>(['voluntario']);
@@ -269,7 +271,7 @@ export function LoginView({
             <div className="mb-6">
               <h2 className="font-display text-2xl font-bold text-[#182424]">
                 {mode === 'bootstrap'
-                  ? 'Configuração Inicial do Administrador'
+                  ? 'Cadastrar Administrador'
                   : mode === 'request'
                     ? 'Solicitar Primeiro Acesso'
                     : mode === 'login'
@@ -280,7 +282,7 @@ export function LoginView({
               </h2>
               <p className="text-sm text-[#556262] mt-1.5">
                 {mode === 'bootstrap'
-                  ? 'Defina o primeiro acesso administrativo para liberar os módulos do Instituto SER.'
+                  ? 'Crie a conta inicial de administrador para liberar os módulos do Instituto SER e gerenciar autorizações.'
                   : mode === 'request'
                     ? 'Preencha seus dados. O acesso será liberado somente após autorização do administrador.'
                     : mode === 'login'
@@ -506,7 +508,7 @@ export function LoginView({
                 {loading
                   ? 'Processando...'
                   : mode === 'bootstrap'
-                    ? 'Criar Conta Administrativa e Entrar'
+                    ? 'Cadastrar Administrador e Entrar'
                     : mode === 'request'
                       ? 'Enviar Solicitação para Autorização'
                       : mode === 'login'
@@ -520,6 +522,20 @@ export function LoginView({
             <div className="mt-5 pt-5 border-t border-[#E5E1D8] flex flex-wrap items-center justify-between gap-2 text-xs text-[#556262]">
               {mode === 'login' && (
                 <>
+                  {!bootstrapped && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError(null);
+                        setInfoMessage(null);
+                        setMode('bootstrap');
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[#144A47] hover:underline font-semibold cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      Cadastrar Administrador
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
@@ -543,39 +559,50 @@ export function LoginView({
                   >
                     Esqueci minha senha
                   </button>
-                  {!bootstrapped && (
-                    <button
-                      type="button"
-                      onClick={() => setMode('bootstrap')}
-                      className="text-[#556262] hover:underline cursor-pointer"
-                    >
-                      Configurar primeiro acesso
-                    </button>
-                  )}
                 </>
               )}
 
               {(mode === 'bootstrap' || mode === 'request') && (
-                <button
-                  type="button"
-                  onClick={() => {
-                    setError(null);
-                    setInfoMessage(null);
-                    setMode('login');
-                  }}
-                  className="text-[#0E5A75] hover:underline font-medium cursor-pointer"
-                >
-                  {mode === 'bootstrap'
-                    ? 'Já possuo conta / Usar código administrativo'
-                    : 'Já fui autorizado(a) · Voltar ao login'}
-                </button>
+                <div className="w-full flex flex-wrap items-center justify-between gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setError(null);
+                      setInfoMessage(null);
+                      setMode('login');
+                    }}
+                    className="text-[#0E5A75] hover:underline font-medium cursor-pointer"
+                  >
+                    {mode === 'bootstrap'
+                      ? 'Já possuo conta · Entrar'
+                      : 'Já fui autorizado(a) · Voltar ao login'}
+                  </button>
+                  {mode === 'request' && !bootstrapped && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setError(null);
+                        setInfoMessage(null);
+                        setMode('bootstrap');
+                      }}
+                      className="inline-flex items-center gap-1.5 text-[#144A47] hover:underline font-semibold cursor-pointer"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      Cadastrar Administrador
+                    </button>
+                  )}
+                </div>
               )}
 
               {(mode === 'forgot' || mode === 'reset') && (
                 <>
                   <button
                     type="button"
-                    onClick={() => setMode('login')}
+                    onClick={() => {
+                      setError(null);
+                      setInfoMessage(null);
+                      setMode('login');
+                    }}
                     className="text-[#0E5A75] hover:underline font-medium cursor-pointer"
                   >
                     Voltar ao login
@@ -583,7 +610,11 @@ export function LoginView({
                   {mode === 'forgot' && (
                     <button
                       type="button"
-                      onClick={() => setMode('reset')}
+                      onClick={() => {
+                        setError(null);
+                        setInfoMessage(null);
+                        setMode('reset');
+                      }}
                       className="text-[#556262] hover:underline cursor-pointer"
                     >
                       Já tenho o código
